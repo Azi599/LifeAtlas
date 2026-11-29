@@ -1223,18 +1223,27 @@ class MainActivity:ComponentActivity() {
                                 store = vm.store, revision = state.revision,
                                 onPreviewImage = { previewImage = it },
                                 onSaveInsight = vm::saveLiveInsight,
+                                inlineSaveInsight = false,
                                 onOpenReport = { fid, fname -> activeReportId = fid; activeReportName = fname },
                                 onOpenAiSettings = ::openAiSettingsFromChat)
                             val answerText = turn.result.s("answer").trim()
+                            val savableInsight = remember(turn.result, objects) {
+                                extractSavableInsightCandidate(turn.result, objects)
+                            }
                             val canRetryTurn = isLatestTurn && !state.busy && state.pending == null &&
                                 turn.request.input.isNotBlank() && turn.request.images.isEmpty() && turn.request.attachments.isEmpty()
-                            if (hasNaturalAnswer || (hasNaturalAnswer && canQuickUndo)) {
+                            if (hasNaturalAnswer || savableInsight != null) {
                                 val barColors = MaterialTheme.colorScheme
                                 Row(
                                     Modifier.fillMaxWidth().padding(top = 2.dp),
                                     horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.End),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
+                                    savableInsight?.let { (suggestedTitle, savableReq) ->
+                                        SaveInsightTextAction(suggestedTitle = suggestedTitle) { finalTitle ->
+                                            vm.saveLiveInsight(finalTitle, savableReq)
+                                        }
+                                    }
                                     if (hasNaturalAnswer) {
                                         TextButton(
                                             onClick = {
@@ -1361,6 +1370,7 @@ class MainActivity:ComponentActivity() {
                                 store = vm.store, revision = state.revision,
                                 onPreviewImage = { previewImage = it },
                                 onSaveInsight = vm::saveLiveInsight,
+                                inlineSaveInsight = true,
                                 onOpenReport = { fid, fname -> activeReportId = fid; activeReportName = fname },
                                 onOpenAiSettings = ::openAiSettingsFromChat)
                         }
@@ -1413,6 +1423,8 @@ class MainActivity:ComponentActivity() {
                 }
                 "plans" -> planModeItems(
                     workspace = state.planWorkspace,
+                    metrics = state.objects,
+                    reminders = state.reminders,
                     subTab = planSubTab,
                     onSubTabChange = { planSubTab = it },
                     expandedPlanId = expandedPlanId,
@@ -1428,6 +1440,10 @@ class MainActivity:ComponentActivity() {
                         vm.makeupFailedPlan(pid, pk)
                         celebratingPlanId = pid
                     },
+                    onExcuseFailed = { pid, pk -> vm.excuseFailedPlan(pid, pk) },
+                    onFreezePlan = { pid, until -> vm.setPlanFrozenUntil(pid, until) },
+                    onSetGlobalVacation = { until -> vm.setGlobalVacationUntil(until) },
+                    onDismissCatchUp = { vm.dismissPlanCatchUpSummary() },
                     onEditPlan = { p -> editingPlan = p },
                     onToggleEnabled = { p, en -> vm.savePlan(p.copy(enabled = en)) },
                     onDeletePlan = { pid ->
@@ -1775,9 +1791,11 @@ class MainActivity:ComponentActivity() {
     if (creatingPlan || editingPlan != null) {
         PlanEditorDialog(
             initial = editingPlan,
+            metrics = objects,
+            reminders = state.reminders,
             onDismiss = { creatingPlan = false; editingPlan = null },
-            onSave = { plan ->
-                vm.savePlan(plan)
+            onSave = { plan, reminderEnabled, reminderTime ->
+                vm.savePlan(plan, reminderEnabled = reminderEnabled, reminderTime = reminderTime)
                 creatingPlan = false
                 editingPlan = null
             }

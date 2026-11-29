@@ -2,9 +2,9 @@
 
 更新于 2026-11-29。源码位于 `C:\Users\lala\Documents\Codex\2026-11-13\https-chatgpt-com-share-6af655f8-a764\work\LifeAtlas`（分支 `build/verify-android`），构建缓存、测试产物与安装包位于 D 盘。架构设计、数据底层、Agent 引擎、视觉与交互全部围绕「原生自由 Agent + 简洁优雅体验」统一迭代。
 
-> **发版硬性规范**：每次更新正式包 `D:\ai-projects\LifeAtlas\outputs\LifeAtlas-v31.apk` 前，必须递增 `gradle.properties` 中的 `atlasVersionCode`（+1）并同步推进 `atlasVersionName`（以及 `app/build.gradle.kts` 默认值），并用 `aapt2 dump badging` 核验，确保手机安装器直接识别为平滑升级（「更新」），不再弹出「重新安装还是直接打开」。发布 GitHub Release 时必须附带清晰具体的 Markdown 分项更新说明（`Publish-GitHubRelease.ps1` 已内置强制拦截）。当前正式版本：**`versionCode = 37` / `versionName = 0.4.5`**。
+> **发版硬性规范**：每次发版必须以 `:app:assembleStandaloneRelease`（R8 代码压缩 + 资源缩减 + `isDebuggable = false` + ART Baseline Profile）产出规范命名的 APK（`D:\ai-projects\LifeAtlas\outputs\LifeAtlas-v<ver>-c<code>.apk`），同步递增 `gradle.properties` 中的 `atlasVersionCode`（+1）与 `atlasVersionName`（及 `app/build.gradle.kts` 默认值），经 `aapt2 dump badging`（核验包名 `com.lifeatlas.app.newhost.test` 且无 `application-debuggable`）与 `apksigner verify`（锁定签名指纹不变）验收通过，完成 Git commit + 同名 tag 后，再通过 `Publish-GitHubRelease.ps1` 推送含详尽 Markdown 日志的 GitHub Release。当前正式版本：**`versionCode = 38` / `versionName = 0.4.6`**（`4.58 MB` 真 Release 包）。
 
-## 防复发工程铁律（2026-11-27 沉淀，后续每次改动必检）
+## 防复发工程铁律（2026-11-27 沉淀，2026-11-29 扩充，后续每次改动必检）
 
 1. **读写锁与网络锁彻底分离**：数据库读取/刷新（`loadMutex`）、本地快速写入（`localMutex`）与长耗时 AI 网络请求（`commandMutex`）严禁共用同一把锁或同一个顶栏 `busy` 状态，杜绝首页 AI 思考拖死其他页面同步与按钮。
 2. **收支记录、分析与存款余额三方同源一致**：凡写入 `income`/`expense` 人民币收支的入口（AI `atlas.record`、首页快捷记录、手工新增/编辑表单），必须打通默认账户口径（`default_account_id/name` → 长期记忆默认账户 → 活跃账户预选 + 一键切换/显式 `noDefaultAccount`），防止记入收支统计却悬空不更新账户存款。
@@ -12,8 +12,25 @@
 4. **对话库更新禁止 `CONFLICT_REPLACE`**：`HomeConversation` 更新已有 `turns` 行（收藏、回执刷新）必须原地 `UPDATE turns SET body = ? WHERE id = ?`，严禁 `CONFLICT_REPLACE` 重分配 `seq` 破坏时间顺序。
 5. **配置项展示与编辑单一真相源**：快捷项自动推荐过滤（排除 `role=balance`、禁止 `role=accountChange`）必须在首页展示、管理弹窗初始勾选与设置摘要三处共用 `recommendedQuickChoices`，禁止双份过滤漂移。
 6. **多模型协议统一收口 + 富文本思考渲染**：Responses API 统一在 `chatTurn` 入口强制流式，完整解析 `reasoning_summary_part.added/done`、`reasoning_summary_text.delta/done`、`reasoning_text.delta` 与双键工具流；思考正文统一复用 `ChatMarkdownText(compact=true, muted=true)`，禁止裸 `Text()` 暴露 `**` 星号。
+7. **真 Release 交付 + Git 版本化 + 运行时数据自检**：禁止以可调试 `debug` 包作为正式交付，统一走 `release`（保留 `.test` 后缀与锁定证书、关闭 `isDebuggable`、开启 R8 与 `proguard-rules.pro` 保护枚举/Serializable/ViewModel）；每次发版先完成 Git 提交与打标；应用启动自动运行 `DataIntegrityChecker` 四项一致性核对。
 
 ## 最新实现概览（2026-11-29）
+
+### 0000000. 根基加固（真 Release R8 构建 + Git 版本化 + 数据自检）+ 计划模式 2.0 拆表重构 + 视觉精修（`0.4.6 / v38` 已发布 GitHub Release）
+- **真正优化的 Release 构建与安全加固（`app/build.gradle.kts` / `app/proguard-rules.pro` / `Publish-GitHubRelease.ps1`）**：
+  - 新增 `release` 构建类型，保持包名 `com.lifeatlas.app.newhost.test` 与锁定证书指纹 `d6726c1a...b6a94` 100% 一致（无损升级不丢数据），关闭 `isDebuggable`（防 USB 读库），开启 R8 代码压缩/优化与资源缩减并合入 Compose ART Baseline Profile（`baseline.prof`），APK 从 `30.21 MB` 降至 **`4.58 MB`**；
+  - 补齐 `v0.4.5-c37` 与 `v0.4.6-c38` Git 基线提交与标签，`.gitignore` 隔离 `/android-user/` 与 `*.apk`，本地产物统一按 `LifeAtlas-v0.4.6-c38.apk` 规范命名。
+- **运行时数据一致性自检与真实对话回归集（`DataIntegrityCheck.kt` / `AtlasModel.kt` / `SettingsPanel.kt` / `docs/eval-conversations.json` / `Run-RealModelEval.ps1`）**：
+  - 启动后台异步核对 4 项核心口径（账户推算余额 vs 实测 + 绑定流水、近 30 天时间轴 vs 分析页条数、星辉余额 vs 全量账本流水与孤立日志、活跃记录 vs 有效事件），正常零打扰、异常即提醒，并在「我的 → 数据管理」提供完整明细与「立即自检」；
+  - 建立 40 句真实用户对话回归集（`docs/eval-conversations.json`）及独立真模型验收脚本（`D:\ai-projects\LifeAtlas\tooling\Run-RealModelEval.ps1`）；JVM 单测扩充至 **134/134** 全绿。
+- **计划模式 2.0 底层拆表、联动打通与反劝退机制（`AtlasStore.kt` v13 / `PlanModeStore.kt` / `PlanModeEngine.kt` / `PlanModeUi.kt` / `Actions.kt` / `Analytics.kt` / `AgentTools.kt`）**：
+  - 数据库升级至 `schemaVersion = 13`，将计划模式拆出 4 张正规表（`atlas_plans`、`atlas_plan_logs`、`atlas_starlight_ledger`、`atlas_starlight_rewards`），自动无损迁移 v0.4.5 旧 JSON、永久保留全量星辉流水（移除 180 条截断）、行级事务杜绝并发覆盖，自动随 JSONL/ZIP 备份恢复；分析页「时段概览」新增 SQL 统计的「计划达成」完成率摘要；
+  - 计划支持绑定指标与达标条件（如「运动时长 ≥ 30 分钟」，`Actions.record` 落库含当日累计达标自动打卡加星辉）以及一键挂载现有系统真闹铃（`atlas_reminders` + `setAlarmClock`）；
+  - 重做反劝退结算：新增「月度星盾」（每月首漏免扣保连胜）、单计划/全局「请假冻结」保连胜，多日回归按单计划上限 2 次与全局封顶 60 星辉温和结算，并以顶部「这几天小结」支持一键「请假返还」或「补记」。
+- **时间轴与对话体验 3 项细节精修（`AtlasComponents.kt` / `Timeline.kt` / `Results.kt` / `MainActivity.kt`）**：
+  - 彻底移除时间轴副标题中的「变动值 / 当时值」内部词，改为「收入 / 支出 / 转账 / 余额快照 / 时长 / 实测」；
+  - 收入自动展示 `+` 号 + 翡翠青 + 独立入账箭头 `AtlasSymbol.Income`，支出展示 `-` 号 + 珊瑚红 + 独立出账箭头 `AtlasSymbol.Expense`，转账采用海蓝双向箭头；
+  - 对话回复下的独立「存为常用洞察」大按钮优雅收进底部轻操作行（`存为洞察 · 复制 · 重试 · 撤销`）。
 
 ### 000000. 「星辉计划模式」+ 全应用流畅度 8 项深度优化（`0.4.5 / v37` 已发布 GitHub Release）
 - **「星辉」计划模式与积分星阶体系（`PlanModeEngine.kt` / `PlanModeUi.kt` / `AtlasModel.kt` / `AgentTools.kt` / `Planner.kt` / `MainActivity.kt` / `AtlasComponents.kt`）**：

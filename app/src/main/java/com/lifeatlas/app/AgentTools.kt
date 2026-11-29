@@ -145,17 +145,22 @@ internal object AgentTools {
         .put(
             toolDef(
                 name = "manage_plans",
-                description = "管理用户的「计划模式」与「星辉」积分系统（完成计划加星辉，未完成/逾期扣星辉，可攒星辉兑换心愿奖励）。支持查看计划与星辉(list)、新建计划(create)、打卡/完成计划(complete)、标记未完成扣分(fail)、删除计划(delete)、添加心愿(create_reward)与兑换心愿(redeem_reward)。",
+                description = "管理用户的「计划模式」与「星辉」积分系统（完成计划加星辉，支持绑定指标自动打卡、绑定真闹铃提醒、请假/冻结保连胜、每月首次漏卡免扣盾、以及攒星辉兑换心愿）。支持查看计划与完成率(list/stats)、新建计划(create)、打卡完成(complete)、标记未完成(fail)、请假/冻结(freeze)、漏卡转请假返还(excuse)、删除计划(delete)、添加心愿(create_reward)与兑换心愿(redeem_reward)。",
                 properties = obj(
-                    "mode" to prop("string", "操作类型：list / create / complete / fail / delete / create_reward / redeem_reward"),
-                    "planId" to prop("string", "可选，计划 ID（complete/fail/delete 时可传 planId 或按 title 模糊匹配）"),
+                    "mode" to prop("string", "操作类型：list / stats / create / complete / fail / freeze / excuse / delete / create_reward / redeem_reward"),
+                    "planId" to prop("string", "可选，计划 ID（complete/fail/freeze/excuse/delete 时可传 planId 或按 title 模糊匹配）"),
                     "title" to prop("string", "计划名称或心愿名称"),
                     "kind" to prop("string", "create 时可选：once(单次，默认) / daily(每日) / weekly(每周)"),
-                    "targetDate" to prop("string", "create 时可选：YYYY-MM-DD（默认今天）"),
+                    "targetDate" to prop("string", "create 时可选：YYYY-MM-DD（默认今天）；excuse 时可传要转请假的周期日期 YYYY-MM-DD"),
                     "weeklyTarget" to prop("integer", "weekly 计划每周目标次数（1-7，默认 3）"),
                     "rewardPoints" to prop("integer", "完成奖励星辉（默认 20）"),
                     "penaltyPoints" to prop("integer", "未完成扣除星辉（默认 15）"),
                     "note" to prop("string", "可选备注或验收标准"),
+                    "linkedMetricId" to prop("string", "create 时可选：绑定指标 ID 或指标名称，记录满足条件时自动打卡"),
+                    "autoMatchOp" to prop("string", "create 时可选：自动打卡比较条件 any / >= / > / <= / <"),
+                    "autoMatchThreshold" to prop("string", "create 时可选：自动打卡阈值数值字符串，如 30"),
+                    "reminderTime" to prop("string", "create 时可选：HH:mm，直接挂载系统真闹铃提醒"),
+                    "untilDate" to prop("string", "freeze 时可选：请假/冻结截止日期 YYYY-MM-DD（传空串表示取消请假；未传 planId/title 时作用于全局休假）"),
                     "costPoints" to prop("integer", "create_reward 时必填：兑换所需星辉"),
                     "rewardId" to prop("string", "redeem_reward 时可选，心愿 ID 或按 title 匹配")
                 ),
@@ -314,17 +319,14 @@ internal object AgentTools {
     }
 
     /**
-     * 执行「计划模式与星辉积分」读写操作（与界面共用同一份 PlanEngine 引擎，100% 同步一致）。
+     * 执行「计划模式与星辉积分」读写操作（行级 SQLite 原子读写，杜绝并发覆盖）。
      */
     internal fun executePlanTool(actions: Actions, rawArgs: JSONObject): JSONObject {
         val store = actions.store
         val today = java.time.LocalDate.now()
         val mode = rawArgs.s("mode", "list").trim().lowercase()
-        val settled = PlanEngine.settleExpiredPlans(store.planWorkspace(), today)
-        var ws = settled.workspace
-        if (settled.settledCount > 0) {
-            store.savePlanWorkspaceDirect(ws)
-        }
+        val settled = store.settleExpiredPlansDirect(today)
+        val ws = settled.workspace
 
         fun findPlan(): AtlasPlan? {
             val pid = rawArgs.s("planId").trim()
@@ -333,6 +335,16 @@ internal object AgentTools {
             if (query.isBlank()) return null
             return ws.plans.firstOrNull { !it.archived && it.title.equals(query, ignoreCase = true) }
                 ?: ws.plans.firstOrNull { !it.archived && it.title.contains(query, ignoreCase = true) }
+        }
+
+        fun resolveLinkedMetricId(ref: String): String {
+            val clean = ref.trim()
+            if (clean.isBlank()) return ""
+            store.one("atlas_objects", clean)?.takeIf { it.s("type") == "METRIC" && it.optInt("archived") == 0 }?.let { return it.s("id") }
+            val metrics = store.metrics()
+            return metrics.firstOrNull { it.s("title").equals(clean, ignoreCase = true) }?.s("id")
+                ?: metrics.firstOrNull { it.s("title").contains(clean, ignoreCase = true) }?.s("id")
+                ?: ""
         }
 
         return when (mode) {
@@ -345,7 +357,12 @@ internal object AgentTools {
                 val weeklyTarget = rawArgs.optInt("weeklyTarget", 3).coerceIn(1, 7)
                 val rewardPoints = rawArgs.optInt("rewardPoints", 20).coerceIn(1, 5000)
                 val penaltyPoints = rawArgs.optInt("penaltyPoints", 15).coerceIn(0, 5000)
-                val plan = AtlasPlan(
+                val linkedMetricId = resolveLinkedMetricId(rawArgs.s("linkedMetricId"))
+                val rawOp = PlanAutoMatchOp.fromId(rawArgs.s("autoMatchOp"))
+                val effectiveOp = if (linkedMetricId.isNotBlank() && rawOp == PlanAutoMatchOp.NONE) {
+                    if (rawArgs.s("autoMatchThreshold").isNotBlank()) PlanAutoMatchOp.GTE else PlanAutoMatchOp.ANY
+                } else rawOp
+                val draftPlan = AtlasPlan(
                     id = uid(),
                     title = title,
                     note = rawArgs.s("note").trim(),
@@ -353,21 +370,29 @@ internal object AgentTools {
                     targetDate = targetDate,
                     weeklyTarget = weeklyTarget,
                     rewardPoints = rewardPoints,
-                    penaltyPoints = penaltyPoints
+                    penaltyPoints = penaltyPoints,
+                    linkedMetricId = linkedMetricId,
+                    autoMatchOp = if (linkedMetricId.isNotBlank()) effectiveOp else PlanAutoMatchOp.NONE,
+                    autoMatchThreshold = if (linkedMetricId.isNotBlank()) rawArgs.s("autoMatchThreshold").trim() else ""
                 )
-                ws = ws.copy(plans = listOf(plan) + ws.plans)
-                store.savePlanWorkspaceDirect(ws)
+                val reminderTime = rawArgs.s("reminderTime").trim()
+                val reminderId = if (reminderTime.isNotBlank()) {
+                    store.syncPlanReminderDirect(draftPlan, true, reminderTime)
+                } else ""
+                val plan = draftPlan.copy(reminderId = reminderId)
+                store.upsertPlanDirect(plan)
+                val updated = store.planWorkspace()
                 obj(
                     "created" to true,
                     "plan" to plan.toJson(),
-                    "starlightPoints" to ws.points,
+                    "starlightPoints" to updated.points,
+                    "reminderId" to reminderId,
                     "message" to "已创建${kind.label}「$title」（完成 +$rewardPoints / 未完成 -$penaltyPoints 星辉）"
                 )
             }
             "complete", "done", "checkin", "check_in" -> {
                 val target = findPlan() ?: error("未找到匹配的计划，请先用 list 确认计划名称或 ID")
-                val res = PlanEngine.toggleOrAdvancePlan(ws, target.id, today)
-                store.savePlanWorkspaceDirect(res.workspace)
+                val res = store.toggleOrAdvancePlanDirect(target.id, today)
                 obj(
                     "completed" to true,
                     "planId" to target.id,
@@ -380,8 +405,7 @@ internal object AgentTools {
             }
             "fail", "miss", "give_up" -> {
                 val target = findPlan() ?: error("未找到匹配的计划")
-                val res = PlanEngine.markPlanFailed(ws, target.id, today)
-                store.savePlanWorkspaceDirect(res.workspace)
+                val res = store.markPlanFailedDirect(target.id, today)
                 obj(
                     "failed" to true,
                     "planId" to target.id,
@@ -391,20 +415,59 @@ internal object AgentTools {
                     "message" to res.message
                 )
             }
+            "freeze", "vacation", "leave" -> {
+                val untilRaw = rawArgs.s("untilDate").trim()
+                if (untilRaw.isNotBlank()) java.time.LocalDate.parse(untilRaw)
+                val target = findPlan()
+                val fromStr = if (untilRaw.isBlank()) "" else today.toString()
+                if (target != null) {
+                    store.setPlanFrozenUntilDirect(target.id, fromStr, untilRaw)
+                    obj(
+                        "frozen" to untilRaw.isNotBlank(),
+                        "planId" to target.id,
+                        "title" to target.title,
+                        "untilDate" to untilRaw,
+                        "message" to if (untilRaw.isNotBlank()) "已为「${target.title}」请假冻结至 $untilRaw（期间免扣分、保连胜）"
+                        else "已恢复计划「${target.title}」正常打卡"
+                    )
+                } else {
+                    store.setGlobalVacationUntilDirect(fromStr, untilRaw)
+                    obj(
+                        "globalVacation" to untilRaw.isNotBlank(),
+                        "untilDate" to untilRaw,
+                        "message" to if (untilRaw.isNotBlank()) "已开启全局休假模式至 $untilRaw（期间所有计划免扣分、保连胜）"
+                        else "已结束全局休假模式"
+                    )
+                }
+            }
+            "excuse", "refund_leave" -> {
+                val target = findPlan() ?: error("未找到匹配的计划")
+                val pk = rawArgs.s("targetDate").trim().ifBlank { target.failedPeriods.lastOrNull().orEmpty() }
+                require(pk.isNotBlank()) { "该计划没有待处理的逾期记录" }
+                val res = store.excuseFailedPlanDirect(target.id, pk)
+                obj(
+                    "excused" to true,
+                    "planId" to target.id,
+                    "periodKey" to pk,
+                    "delta" to res.delta,
+                    "starlightPoints" to res.workspace.points,
+                    "message" to res.message
+                )
+            }
             "delete", "remove" -> {
                 val target = findPlan() ?: error("未找到要删除的计划")
-                ws = ws.copy(plans = ws.plans.filterNot { it.id == target.id })
-                store.savePlanWorkspaceDirect(ws)
-                obj("deleted" to true, "planId" to target.id, "title" to target.title, "starlightPoints" to ws.points)
+                val (_, remId) = store.deletePlanDirect(target.id)
+                if (remId.isNotBlank()) store.deletePlanReminderIfExists(remId)
+                val updated = store.planWorkspace()
+                obj("deleted" to true, "planId" to target.id, "title" to target.title, "starlightPoints" to updated.points)
             }
             "create_reward" -> {
                 val title = rawArgs.s("title").trim()
                 val cost = rawArgs.optInt("costPoints", 0)
                 require(title.isNotBlank() && cost > 0) { "请提供心愿名称（title）与正数所需星辉（costPoints）" }
-                val reward = StarlightReward(id = uid(), title = title, costPoints = cost, note = rawArgs.s("note").trim())
-                ws = ws.copy(rewards = listOf(reward) + ws.rewards)
-                store.savePlanWorkspaceDirect(ws)
-                obj("createdReward" to true, "reward" to reward.toJson(), "starlightPoints" to ws.points)
+                val reward = store.addStarlightRewardDirect(title, cost, rawArgs.s("note").trim())
+                val updated = store.planWorkspace()
+                obj("createdReward" to true, "reward" to reward.toJson(), "starlightPoints" to updated.points)
             }
             "redeem_reward" -> {
                 val rid = rawArgs.s("rewardId").trim()
@@ -412,19 +475,45 @@ internal object AgentTools {
                 val target = ws.rewards.firstOrNull { rid.isNotBlank() && it.id == rid }
                     ?: ws.rewards.firstOrNull { query.isNotBlank() && it.title.contains(query, ignoreCase = true) }
                     ?: error("未找到对应的星辉心愿")
-                val res = PlanEngine.redeemReward(ws, target.id)
-                store.savePlanWorkspaceDirect(res.workspace)
+                val res = store.redeemStarlightRewardDirect(target.id)
                 obj("redeemed" to true, "title" to target.title, "delta" to res.delta, "starlightPoints" to res.workspace.points, "message" to res.message)
+            }
+            "stats" -> {
+                val stats30 = store.queryPlanCompletionStats(today.minusDays(29), today)
+                val stats7 = store.queryPlanCompletionStats(today.minusDays(6), today)
+                obj(
+                    "starlightPoints" to ws.points,
+                    "last7Days" to obj(
+                        "completed" to stats7.completedCount,
+                        "failed" to stats7.failedCount,
+                        "excused" to stats7.excusedCount,
+                        "completionRatePct" to (stats7.completionRate * 100f).toInt(),
+                        "netStarlightDelta" to stats7.netStarlightDelta
+                    ),
+                    "last30Days" to obj(
+                        "completed" to stats30.completedCount,
+                        "failed" to stats30.failedCount,
+                        "excused" to stats30.excusedCount,
+                        "autoChecked" to stats30.autoCheckedCount,
+                        "completionRatePct" to (stats30.completionRate * 100f).toInt(),
+                        "netStarlightDelta" to stats30.netStarlightDelta
+                    )
+                )
             }
             else -> {
                 val (rank, _) = resolveStarlightRank(ws.points)
+                val stats30 = store.queryPlanCompletionStats(today.minusDays(29), today)
                 obj(
                     "starlightPoints" to ws.points,
                     "rank" to rank.title,
+                    "monthlyGraceAvailable" to ws.hasMonthlyGraceAvailable(today),
+                    "vacationUntilDate" to ws.vacationUntilDate,
+                    "completionRate30dPct" to (stats30.completionRate * 100f).toInt(),
                     "plans" to JSONArray(ws.plans.filterNot { it.archived }.map { p ->
                         p.toJson()
                             .put("doneToday", PlanEngine.isCompletedForDate(p, today))
                             .put("failedToday", PlanEngine.isFailedForDate(p, today))
+                            .put("frozenToday", p.isFrozenOn(today))
                             .put("streak", PlanEngine.currentStreak(p, today))
                     }),
                     "rewards" to JSONArray(ws.rewards.map { it.toJson() }),

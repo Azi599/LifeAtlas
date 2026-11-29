@@ -2480,12 +2480,28 @@ class Actions(val store:AtlasStore) {
                 }
             }
         }
+        val autoCompletedPlans = if (runWorkflow) {
+            runCatching {
+                store.autoCheckPlansForRecord(
+                    metricId = metric,
+                    metricTitle = owner.s("title"),
+                    metricKind = kind,
+                    metricUnit = c.s("unit"),
+                    factDate = date,
+                    factValue = value
+                )
+            }.getOrDefault(emptyList())
+        } else emptyList()
         return recordOutputReceipt(
             id = id, eventId = e, metricId = metric, metricTitle = owner.s("title"),
             value = value, config = c, date = date, fields = fields,
             startAt = start, endAt = end, zone = zone, occurredAt = occurred,
             triggeredWorkflows = triggeredWorkflows.takeIf { it.length() > 0 }
-        )
+        ).apply {
+            if (autoCompletedPlans.isNotEmpty()) {
+                put("autoCompletedPlans", JSONArray(autoCompletedPlans))
+            }
+        }
     }
     private fun indexFields(f:JSONObject) {
         val fields=JSONObject(f.s("fields_json"));store.query("SELECT id,field_id FROM atlas_fields WHERE fact_id=?",arrayOf(f.s("id"))).filter{!fields.has(it.s("field_id"))}.forEach{store.remove("atlas_fields",it.s("id"))};fields.keys().forEach{k->store.put("atlas_fields",obj("id" to "${f.s("id")}:$k","fact_id" to f.s("id"),"field_id" to k,"value" to fields.s(k),"type" to if(fields.s(k).toBigDecimalOrNull()!=null) "decimal" else "text"))}

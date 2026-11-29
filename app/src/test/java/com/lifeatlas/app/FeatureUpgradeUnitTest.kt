@@ -909,29 +909,30 @@ class FeatureUpgradeUnitTest {
         }
         assertTrue("星辉不足必须拦截兑换", insufficientThrown)
 
-        // 4. 跨到 d3 (2026-11-29)：oncePlan(11-27 逾期 -20) 与 dailyPlan(11-28 漏卡 -15) 自动结算共扣 35 -> 结余 -25（暗夜蓄光）
+        // 4. 跨到 d3 (2026-11-29)：oncePlan(11-27 逾期) 命中 11 月「月度星盾」免扣 1 次，dailyPlan(11-28 漏卡) 扣 15 -> 结余 -5（暗夜蓄光）
         val s1 = PlanEngine.settleExpiredPlans(ws, d3)
         assertEquals(2, s1.settledCount)
-        assertEquals(35, s1.totalDeducted)
-        assertEquals(-25, s1.workspace.points)
+        assertEquals(1, s1.graceWaivedCount)
+        assertEquals(15, s1.totalDeducted)
+        assertEquals(-5, s1.workspace.points)
         assertEquals("暗夜蓄光", resolveStarlightRank(s1.workspace.points).first.title)
 
         // 5. 同日重复跑自动结算必须 100% 幂等，0 重复扣分
         val s2 = PlanEngine.settleExpiredPlans(s1.workspace, d3)
         assertEquals(0, s2.settledCount)
-        assertEquals(-25, s2.workspace.points)
+        assertEquals(-5, s2.workspace.points)
 
-        // 6. 对 11-28 漏卡执行「补记完成」：冲正 -15 扣分并加 +20 完成奖励 = 净 +35，结余回到 +10 且连胜恢复为 2 天
+        // 6. 对 11-28 漏卡执行「补记完成」：冲正 -15 扣分并加 +20 完成奖励 = 净 +35，结余回到 +30 且连胜恢复为 2 天
         val makeup = PlanEngine.makeupFailedPeriod(s2.workspace, "p_daily", d2.toString())
         assertEquals(35, makeup.delta)
-        assertEquals(10, makeup.workspace.points)
+        assertEquals(30, makeup.workspace.points)
         val dailyAfterMakeup = makeup.workspace.plans.first { it.id == "p_daily" }
         assertEquals(2, PlanEngine.currentStreak(dailyAfterMakeup, d2))
 
-        // 7. 主动记为未完成：在 d3 主动放弃今日每日计划 -> 扣 15
+        // 7. 主动记为未完成：在 d3 主动放弃今日每日计划 -> 扣 15，结余 15
         val failToday = PlanEngine.markPlanFailed(makeup.workspace, "p_daily", d3)
         assertEquals(-15, failToday.delta)
-        assertEquals(-5, failToday.workspace.points)
+        assertEquals(15, failToday.workspace.points)
 
         // 8. 跨到下周（12-01）：上周 weeklyPlan 已达标 2/2 绝不扣分
         val nextWeekSettle = PlanEngine.settleExpiredPlans(failToday.workspace, nextWeekDay)

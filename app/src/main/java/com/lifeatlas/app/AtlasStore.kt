@@ -26,8 +26,8 @@ private fun databaseCommits(path: String): DatabaseCommits = synchronized(databa
     databases[path]?.get() ?: DatabaseCommits().also { databases[path] = WeakReference(it) }
 }
 
-class AtlasStore(val appContext:Context, name:String="lifeatlas.db") : SQLiteOpenHelper(appContext,name,null,12) {
-    val tables=listOf("atlas_objects","atlas_themes","atlas_appearance","atlas_versions","atlas_relations","atlas_events","atlas_event_media","atlas_facts","atlas_fields","atlas_plugins","atlas_layout","atlas_timers","atlas_reminders","atlas_workflows","atlas_builds","atlas_operations","atlas_activity_definitions","atlas_preferences",WORKSPACE_FILES)
+class AtlasStore(val appContext:Context, name:String="lifeatlas.db") : SQLiteOpenHelper(appContext,name,null,13) {
+    val tables=listOf("atlas_objects","atlas_themes","atlas_appearance","atlas_versions","atlas_relations","atlas_events","atlas_event_media","atlas_facts","atlas_fields","atlas_plugins","atlas_layout","atlas_timers","atlas_reminders","atlas_workflows","atlas_builds","atlas_operations","atlas_activity_definitions","atlas_preferences",WORKSPACE_FILES,"atlas_plans","atlas_plan_logs","atlas_starlight_ledger","atlas_starlight_rewards")
     private var journal:JSONArray?=null
     private val databaseCommits = databaseCommits(appContext.getDatabasePath(name).absolutePath)
     internal val commits = databaseCommits.changes.asStateFlow()
@@ -41,9 +41,11 @@ class AtlasStore(val appContext:Context, name:String="lifeatlas.db") : SQLiteOpe
         eventMediaSchema(db)
         reminderExtendedSchema(db)
         reclassifyTriggerSchema(db)
+        planTablesSchema(db)
         AtlasMigration.ensureMetadataSchema(db)
         if (!db.isReadOnly) {
             runCatching { QuickRecordStore(appContext).ensureMigratedToDatabase(db) }
+            runCatching { migrateLegacyPlanWorkspaceIfNeeded(db) }
         }
         val persistedEpoch = AtlasMigration.readPersistedEpoch(db)
         if (persistedEpoch > currentEpoch()) synchronized(databaseCommits) {
@@ -76,6 +78,7 @@ class AtlasStore(val appContext:Context, name:String="lifeatlas.db") : SQLiteOpe
         activityDefinitionSchema(db)
         preferenceSchema(db)
         eventMediaSchema(db)
+        planTablesSchema(db)
         AtlasMigration.ensureMetadataSchema(db)
         AtlasMigration.writePersistedEpoch(db, 1L)
         createWorkspaceFilesSchema(db)
@@ -187,7 +190,7 @@ class AtlasStore(val appContext:Context, name:String="lifeatlas.db") : SQLiteOpe
             db.execSQL("INSERT INTO atlas_events(id,raw_input,source,created_at,updated_at,zone) SELECT id,'','legacy',recorded_at,recorded_at,zone FROM events")
             db.execSQL("INSERT INTO atlas_facts(id,event_id,metric_id,kind,value,local_date,precision,zone,created_at,updated_at) SELECT id,event_id,metric_id,kind,value,local_date,'DATE',zone,created_at,updated_at FROM records")
         } else {
-            require(oldVersion in 2..11) { "缺少数据库迁移：$oldVersion → $newVersion" }
+            require(oldVersion in 2..12) { "缺少数据库迁移：$oldVersion → $newVersion" }
             if (oldVersion == 2) revisionSchema(db)
             if (oldVersion <= 3) {
                 db.execSQL("ALTER TABLE atlas_timers ADD COLUMN elapsed_start INTEGER")
@@ -215,6 +218,8 @@ class AtlasStore(val appContext:Context, name:String="lifeatlas.db") : SQLiteOpe
         db.execSQL("DROP TABLE IF EXISTS atlas_balance_projections")
         db.delete("atlas_aggregates", null, null)
         createWorkspaceFilesSchema(db)
+        planTablesSchema(db)
+        migrateLegacyPlanWorkspaceIfNeeded(db)
         seedVersions(db)
     }
     private fun cv(j:JSONObject)=ContentValues().apply { j.keys().forEach { k-> val v=j.get(k);when {v==JSONObject.NULL->putNull(k);v is Int->put(k,v);v is Long->put(k,v);else->put(k,v.toString())} } }
@@ -1201,6 +1206,8 @@ class AtlasStore(val appContext:Context, name:String="lifeatlas.db") : SQLiteOpe
             db.rawQuery("PRAGMA foreign_key_check",null).use{require(!it.moveToFirst()){ "备份关联校验失败" }}
             db.delete("atlas_aggregates",null,null)
             db.delete("atlas_revisions",null,null)
+            planTablesSchema(db)
+            migrateLegacyPlanWorkspaceIfNeeded(db)
             AtlasMigration.runV10Maintenance(db)
             seedVersions(db)
             val nextEpoch = AtlasMigration.bumpPersistedEpoch(db, currentEpoch() + 1L)

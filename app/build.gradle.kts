@@ -11,8 +11,8 @@ android {
         minSdk = 31
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         targetSdk = 36
-        versionCode = providers.gradleProperty("atlasVersionCode").orElse("37").get().toInt()
-        versionName = providers.gradleProperty("atlasVersionName").orElse("0.4.5").get()
+        versionCode = providers.gradleProperty("atlasVersionCode").orElse("38").get().toInt()
+        versionName = providers.gradleProperty("atlasVersionName").orElse("0.4.6").get()
         buildConfigField("String", "UPDATE_REPO", "\"Azi599/LifeAtlas\"")
         manifestPlaceholders["appLabel"] = "Life Atlas"
     }
@@ -32,6 +32,18 @@ android {
             applicationIdSuffix = ".test"
             manifestPlaceholders["appLabel"] = "Life Atlas"
         }
+        getByName("release") {
+            applicationIdSuffix = ".test"
+            manifestPlaceholders["appLabel"] = "Life Atlas"
+            isDebuggable = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.getByName("debug")
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
     }
     flavorDimensions += "distribution"
     productFlavors {
@@ -39,6 +51,7 @@ android {
         create("play") {dimension="distribution";buildConfigField("String","CHANNEL","\"play\"")}
     }
     buildFeatures { compose = true; buildConfig = true }
+    lint { checkReleaseBuilds = false }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
 }

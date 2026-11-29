@@ -46,6 +46,7 @@ import org.json.JSONObject
     revision: Int = 0,
     onPreviewImage: (String) -> Unit = {},
     onSaveInsight: ((title: String, request: JSONObject) -> Unit)? = null,
+    inlineSaveInsight: Boolean = false,
     onOpenReport: ((fileId: String, fileName: String) -> Unit)? = null,
     onOpenAiSettings: (() -> Unit)? = null
 ) {
@@ -402,21 +403,10 @@ import org.json.JSONObject
                     Text(value.s("message","已启用，后续记录满足条件时将自动执行"),style=MaterialTheme.typography.bodySmall)
                 }
             }
-            if (savableRequest != null && onSaveInsight != null &&
+            if (inlineSaveInsight && savableRequest != null && onSaveInsight != null &&
                 (value.optBoolean("exploration") || value.has("method") || value.has("cashflow") ||
                     value.has("pearson") || value.optBoolean("balanceProjection") || value.optBoolean("spendingShare"))) {
-                val suggestedTitle = remember(value, objects) {
-                    val metricName = objects.firstOrNull { it.s("id") == value.s("metricId") }?.s("title").orEmpty()
-                    val summaryLine = value.s("querySummary").lineSequence().firstOrNull()?.trim().orEmpty()
-                    when {
-                        metricName.isNotBlank() && value.has("method") -> "$metricName · ${methodName(value.s("method"))}"
-                        value.optBoolean("balanceProjection") -> "${value.s("displayName").ifBlank { value.s("account", "账户") }}余额"
-                        value.has("cashflow") -> "收支汇总洞察"
-                        value.has("pearson") -> "指标相关性洞察"
-                        summaryLine.isNotBlank() -> summaryLine.take(18)
-                        else -> "我的常用洞察"
-                    }
-                }
+                val suggestedTitle = suggestInsightTitle(value, objects)
                 SaveInsightActionBar(suggestedTitle = suggestedTitle) { finalTitle ->
                     onSaveInsight(finalTitle, savableRequest)
                 }
@@ -756,18 +746,40 @@ private fun SavedRecordRow(row: JSONObject, objects: List<JSONObject>, onAnalyze
         titleClean.startsWith(metricTitleClean) ||
         metricTitleClean.startsWith(titleClean) ||
         titleClean.removeSuffix("余额").removeSuffix("存款") == metricTitleClean.removeSuffix("余额").removeSuffix("存款")
+    val autoPlanHint = row.optJSONArray("autoCompletedPlans")?.objects().orEmpty().mapNotNull { ap ->
+        val pTitle = ap.s("title").trim()
+        if (pTitle.isBlank()) return@mapNotNull null
+        val d = ap.optInt("delta", 0)
+        val prog = ap.s("progress").trim()
+        when {
+            ap.optBoolean("completed") && d > 0 -> "已自动打卡「$pTitle」+$d 星辉"
+            ap.optBoolean("completed") -> "已自动打卡「$pTitle」"
+            prog.isNotBlank() -> "计划「$pTitle」本周进度 $prog"
+            else -> null
+        }
+    }.joinToString(" · ").takeIf(String::isNotBlank)
     val detail = listOfNotNull(
         metricTitleClean.takeIf { it.isNotBlank() && !redundantMetricSubtitle },
         distinctSpan,
         period.takeIf(String::isNotBlank),
         extraFields,
         triggeredHint,
+        autoPlanHint,
         receiptStatus.takeIf(String::isNotBlank)
     ).joinToString(" · ")
+    val flowDirection = remember(row, config) { resolveRecordFlowDirection(row, config) }
+    val flowColor = semanticFlowColor(flowDirection, LocalAtlasTokens.current, MaterialTheme.colorScheme)
+    val formattedValue = remember(value, flowDirection, numVal) {
+        when {
+            flowDirection == RecordFlowDirection.INCOME && numVal != null && numVal.signum() > 0 && !value.startsWith("+") && !value.startsWith("-") -> "+$value"
+            flowDirection == RecordFlowDirection.EXPENSE && numVal != null && numVal.signum() > 0 && !value.startsWith("-") && !value.startsWith("+") -> "-$value"
+            else -> value
+        }
+    }
     val safeClick = if (receiptStatus == "已删除") ({}) else onClick
-    if (onAnalyze == null || receiptStatus == "已删除") ResultRow(title, value, detail, safeClick)
+    if (onAnalyze == null || receiptStatus == "已删除") ResultRow(title, formattedValue, detail, safeClick, valueColor = flowColor)
     else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.weight(1f)) { ResultRow(title, value, detail, safeClick) }
+        Box(Modifier.weight(1f)) { ResultRow(title, formattedValue, detail, safeClick, valueColor = flowColor) }
         AtlasIconButton(AtlasSymbol.Analysis, "查看${metricTitle}分析", onAnalyze)
     }
 }
@@ -837,6 +849,109 @@ private fun QueryRecords(
                 Text(if (expanded) "收起" else "展开其余 ${records.size - 6} 条")
             }
         }
+    }
+}
+
+internal fun suggestInsightTitle(value: JSONObject, objects: List<JSONObject>): String {
+    val metricName = objects.firstOrNull { it.s("id") == value.s("metricId") }?.s("title").orEmpty()
+    val summaryLine = value.s("querySummary").lineSequence().firstOrNull()?.trim().orEmpty()
+    return when {
+        metricName.isNotBlank() && value.has("method") -> "$metricName · ${methodName(value.s("method"))}"
+        value.optBoolean("balanceProjection") -> "${value.s("displayName").ifBlank { value.s("account", "账户") }}余额"
+        value.has("cashflow") -> "收支汇总洞察"
+        value.has("pearson") -> "指标相关性洞察"
+        summaryLine.isNotBlank() -> summaryLine.take(18)
+        else -> "我的常用洞察"
+    }
+}
+
+/** 从一条对话结果中提取首个可固定为「常用洞察」的动态查询条件与建议标题，用于收进底部轻操作行。 */
+internal fun extractSavableInsightCandidate(
+    result: JSONObject,
+    objects: List<JSONObject>
+): Pair<String, JSONObject>? {
+    val steps = result.optJSONObject("steps") ?: return null
+    steps.keys().forEach { key ->
+        val saved = steps.optJSONObject(key) ?: return@forEach
+        val savableRequest = LiveReadActions.requestFor(saved) ?: return@forEach
+        if (saved.optBoolean("exploration") || saved.has("method") || saved.has("cashflow") ||
+            saved.has("pearson") || saved.optBoolean("balanceProjection") || saved.optBoolean("spendingShare")
+        ) {
+            return suggestInsightTitle(saved, objects) to savableRequest
+        }
+    }
+    return null
+}
+
+/** 收进对话底部轻操作行（「存为洞察 · 复制 · 重试 · 撤销」）的低调固定按钮。 */
+@Composable
+internal fun SaveInsightTextAction(
+    suggestedTitle: String,
+    onConfirmSave: (String) -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    var dialogOpen by remember { mutableStateOf(false) }
+    var savedCount by remember { mutableIntStateOf(0) }
+    var draftTitle by remember(suggestedTitle) { mutableStateOf(suggestedTitle) }
+    val haptics = rememberAtlasHaptics()
+
+    TextButton(
+        onClick = {
+            draftTitle = suggestedTitle
+            dialogOpen = true
+        },
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+        modifier = Modifier.heightIn(min = 32.dp).testTag("save-insight-action"),
+        colors = ButtonDefaults.textButtonColors(
+            contentColor = if (savedCount > 0) colors.primary else colors.onSurfaceVariant
+        )
+    ) {
+        AtlasGlyph(
+            AtlasSymbol.Pin,
+            if (savedCount > 0) colors.primary else colors.onSurfaceVariant,
+            size = 13.dp,
+            accentFill = savedCount > 0
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            if (savedCount > 0) "已存洞察" else "存为洞察",
+            style = MaterialTheme.typography.labelSmall
+        )
+    }
+
+    if (dialogOpen) {
+        AlertDialog(
+            onDismissRequest = { dialogOpen = false },
+            shape = MaterialTheme.shapes.large,
+            containerColor = colors.surface,
+            title = { Text("存为常用洞察卡片") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("将此分析条件固定到分析页，之后每次打开都会按最新记录自动重算。", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    OutlinedTextField(
+                        value = draftTitle,
+                        onValueChange = { draftTitle = it },
+                        label = { Text("洞察名称") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = draftTitle.trim().isNotEmpty(),
+                    onClick = {
+                        haptics()
+                        dialogOpen = false
+                        savedCount++
+                        onConfirmSave(draftTitle.trim())
+                    }
+                ) { Text("固定到分析") }
+            },
+            dismissButton = {
+                TextButton(onClick = { dialogOpen = false }) { Text("取消") }
+            }
+        )
     }
 }
 
@@ -948,7 +1063,13 @@ private fun MemorySavedChips(
 }
 
 @Composable
-private fun ResultRow(title: String, value: String, detail: String, onClick: () -> Unit) {
+private fun ResultRow(
+    title: String,
+    value: String,
+    detail: String,
+    onClick: () -> Unit,
+    valueColor: androidx.compose.ui.graphics.Color = androidx.compose.ui.graphics.Color.Unspecified
+) {
     val colors = MaterialTheme.colorScheme
     Row(
         Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(role = Role.Button, onClick = onClick)
@@ -959,8 +1080,13 @@ private fun ResultRow(title: String, value: String, detail: String, onClick: () 
             Text(title, style = MaterialTheme.typography.titleSmall)
             if (detail.isNotBlank()) Text(detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
         }
-        if (value.isNotBlank()) Text(value, Modifier.widthIn(max = 122.dp),
-            style = MaterialTheme.typography.labelLarge, textAlign = TextAlign.End)
+        if (value.isNotBlank()) Text(
+            value,
+            Modifier.widthIn(max = 122.dp),
+            style = MaterialTheme.typography.labelLarge,
+            color = if (valueColor == androidx.compose.ui.graphics.Color.Unspecified) colors.onSurface else valueColor,
+            textAlign = TextAlign.End
+        )
         AtlasGlyph(AtlasSymbol.Next, colors.onSurfaceVariant, size = 15.dp)
     }
 }

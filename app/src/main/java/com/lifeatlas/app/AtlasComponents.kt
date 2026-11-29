@@ -56,7 +56,7 @@ internal val AtlasPageInset = 18.dp
 internal enum class AtlasSymbol {
     Entry, Plan, History, Analysis, Bars, Heatmap, Person, Back, Next, Down, More, Photo, Camera, File, Plus, Close,
     Send, Stop, Check, Pencil, Delete, Undo, Redo, Calendar, Filter, Folder, Appearance, Ai, Data, Package, Update, Help, Pie,
-    Snapshot, Change, Duration, Workflow, Search, Star, Pin, Fullscreen, Swap, Copy, Refresh
+    Snapshot, Change, Income, Expense, Duration, Workflow, Search, Star, Pin, Fullscreen, Swap, Copy, Refresh
 }
 
 private val glyphStroke = Stroke(1.8f, cap = StrokeCap.Round, join = StrokeJoin.Round)
@@ -329,6 +329,16 @@ internal fun AtlasGlyph(
                     lines("ch3", 16 to 5, 16 to 19)
                     lines("ch4", 13 to 16, 16 to 19, 19 to 16)
                 }
+                AtlasSymbol.Income -> {
+                    if (accentFill) drawCircle(fillTint, 8.2f, Offset(12f, 12f))
+                    lines("inc1", 17 to 7, 7 to 17)
+                    lines("inc2", 7 to 10, 7 to 17, 14 to 17)
+                }
+                AtlasSymbol.Expense -> {
+                    if (accentFill) drawCircle(fillTint, 8.2f, Offset(12f, 12f))
+                    lines("exp1", 7 to 17, 17 to 7)
+                    lines("exp2", 10 to 7, 17 to 7, 17 to 14)
+                }
                 AtlasSymbol.Duration -> {
                     lines("du1", 6 to 4, 18 to 4)
                     lines("du2", 6 to 20, 18 to 20)
@@ -411,6 +421,54 @@ internal fun AtlasIconBadge(
     }
 }
 
+internal enum class RecordFlowDirection {
+    INCOME, EXPENSE, TRANSFER, BALANCE, NEUTRAL
+}
+
+internal fun resolveRecordFlowDirection(
+    row: org.json.JSONObject,
+    configOverride: org.json.JSONObject? = null
+): RecordFlowDirection {
+    val config = configOverride ?: runCatching {
+        org.json.JSONObject(row.s("metric_config", row.s("config", "{}")))
+    }.getOrDefault(org.json.JSONObject())
+    val fields = row.optJSONObject("fields") ?: runCatching {
+        org.json.JSONObject(row.s("fields_json", "{}"))
+    }.getOrDefault(org.json.JSONObject())
+    val role = config.s("role").trim().lowercase()
+    val flow = fields.s("flow").trim().lowercase()
+    val unit = row.s("unit").ifBlank { config.s("unit") }
+    val numeric = row.s("value").toBigDecimalOrNull() ?: row.s("raw_value").toBigDecimalOrNull()
+
+    return when {
+        flow == "transfer" -> RecordFlowDirection.TRANSFER
+        role == "balance" -> RecordFlowDirection.BALANCE
+        flow in setOf("income", "refund") || role == "income" -> RecordFlowDirection.INCOME
+        flow == "expense" || role == "expense" -> RecordFlowDirection.EXPENSE
+        role == "accountchange" || (config.s("kind") == "CHANGE" && Units.currency(unit) == "CNY") -> {
+            when {
+                numeric == null -> RecordFlowDirection.NEUTRAL
+                numeric.signum() > 0 -> RecordFlowDirection.INCOME
+                numeric.signum() < 0 -> RecordFlowDirection.EXPENSE
+                else -> RecordFlowDirection.NEUTRAL
+            }
+        }
+        else -> RecordFlowDirection.NEUTRAL
+    }
+}
+
+internal fun semanticFlowColor(
+    direction: RecordFlowDirection,
+    tokens: AtlasTokens,
+    colors: ColorScheme
+): Color = when (direction) {
+    RecordFlowDirection.INCOME -> if (tokens.dark) Color(0xFF5CE0A4) else Color(0xFF1B8A5A)
+    RecordFlowDirection.EXPENSE -> if (tokens.dark) Color(0xFFFF869A) else Color(0xFFC8465E)
+    RecordFlowDirection.TRANSFER -> tokens.chartPalette.getOrElse(2) { colors.tertiary }
+    RecordFlowDirection.BALANCE -> colors.primary
+    RecordFlowDirection.NEUTRAL -> colors.primary
+}
+
 internal data class SemanticVisual(
     val symbol: AtlasSymbol?,
     val categoryLabel: String,
@@ -419,17 +477,24 @@ internal data class SemanticVisual(
 
 internal fun resolveMetricSemanticVisual(config: org.json.JSONObject, latestOnly: Boolean = false): SemanticVisual {
     val kind = config.s("kind").trim()
-    val role = config.s("role").trim()
+    val role = config.s("role").trim().lowercase()
+    val unit = config.s("unit").trim()
     return when {
-        role == "balance" || kind == "SNAPSHOT" -> {
-            val label = if (latestOnly) "现值" else "当时值"
-            SemanticVisual(AtlasSymbol.Snapshot, label, "$label · 测量或余额快照")
+        role == "income" -> SemanticVisual(AtlasSymbol.Income, "收入", "收入记录")
+        role == "expense" -> SemanticVisual(AtlasSymbol.Expense, "支出", "支出记录")
+        role == "balance" -> {
+            val label = if (latestOnly) "当前余额" else "余额快照"
+            SemanticVisual(AtlasSymbol.Snapshot, label, "$label · 账户余额实测")
         }
-        role in setOf("income", "expense", "accountChange") || kind == "CHANGE" -> {
-            SemanticVisual(AtlasSymbol.Change, "变动值", "变动值 · 增减或收支流水")
-        }
-        role == "sleep" || kind == "ALLOCATION" -> {
+        role == "sleep" || kind == "ALLOCATION" || Units.isTime(unit) -> {
             SemanticVisual(AtlasSymbol.Duration, "时长", "时长 · 时段或累计用时")
+        }
+        kind == "SNAPSHOT" -> {
+            val label = if (latestOnly) "最新值" else "实测"
+            SemanticVisual(AtlasSymbol.Snapshot, label, "$label · 状态或测量记录")
+        }
+        role == "accountchange" || kind == "CHANGE" -> {
+            SemanticVisual(AtlasSymbol.Change, "记录", "增减或收支记录")
         }
         else -> SemanticVisual(null, "指标", "")
     }
@@ -477,9 +542,20 @@ internal fun resolveRecordRowSemanticVisual(row: org.json.JSONObject, grouped: B
         }
     }
     val config = runCatching { org.json.JSONObject(row.s("metric_config", row.s("config", "{}"))) }.getOrDefault(org.json.JSONObject())
+    val direction = resolveRecordFlowDirection(row, config)
+    when (direction) {
+        RecordFlowDirection.INCOME -> return SemanticVisual(AtlasSymbol.Income, "收入", "收入记录")
+        RecordFlowDirection.EXPENSE -> return SemanticVisual(AtlasSymbol.Expense, "支出", "支出记录")
+        RecordFlowDirection.TRANSFER -> return SemanticVisual(AtlasSymbol.Swap, "转账", "账户转账")
+        RecordFlowDirection.BALANCE -> return SemanticVisual(AtlasSymbol.Snapshot, "余额快照", "账户余额实测")
+        RecordFlowDirection.NEUTRAL -> Unit
+    }
     val rawKind = row.s("kind").ifBlank { config.s("kind") }
-    val effectiveConfig = if (config.s("kind").isNotBlank() || rawKind.isBlank()) config
-        else config.copyJson().put("kind", rawKind)
+    val rawUnit = row.s("unit").ifBlank { config.s("unit") }
+    val effectiveConfig = config.copyJson().apply {
+        if (s("kind").isBlank() && rawKind.isNotBlank()) put("kind", rawKind)
+        if (s("unit").isBlank() && rawUnit.isNotBlank()) put("unit", rawUnit)
+    }
     return resolveMetricSemanticVisual(effectiveConfig)
 }
 

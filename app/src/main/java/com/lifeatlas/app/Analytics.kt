@@ -358,6 +358,7 @@ private fun AnalyticsOverview(
     var time by remember(window, state.datasetEpoch) { mutableStateOf<TimeComposition?>(null) }
     var prevTime by remember(prevWindow, state.datasetEpoch) { mutableStateOf<TimeComposition?>(null) }
     var accountHealth by remember(window, state.datasetEpoch) { mutableStateOf<AccountHealthSummary?>(null) }
+    var planStats by remember(window, state.datasetEpoch) { mutableStateOf<PlanCompletionStats?>(null) }
     var currentMonthExpense by remember(state.datasetEpoch, systemToday) { mutableStateOf(BigDecimal.ZERO) }
     var cashFailure by remember(window, state.datasetEpoch) { mutableStateOf("") }
     var activityFailure by remember(window, state.datasetEpoch) { mutableStateOf("") }
@@ -383,7 +384,7 @@ private fun AnalyticsOverview(
             val (nextFinance, nextPrevFinance) = withContext(Dispatchers.IO) {
                 financeOverview(vm.store, window) to runCatching { financeOverview(vm.store, prevWindow) }.getOrNull()
             }
-            val (nextHealth, nextMonthSpent) = withContext(Dispatchers.IO) {
+            val (nextHealth, nextMonthSpent, nextPlanStats) = withContext(Dispatchers.IO) {
                 val healthFrom = minOf(window.from, systemToday.minusDays(29))
                 val healthTo = maxOf(window.to, systemToday)
                 val health = runCatching {
@@ -394,12 +395,16 @@ private fun AnalyticsOverview(
                     vm.store.cashflow(ym.atDay(1).toString(), ym.atEndOfMonth().toString())
                         .firstOrNull { it.s("unit") == "元" }?.s("expense")?.toBigDecimalOrNull() ?: BigDecimal.ZERO
                 }.getOrDefault(BigDecimal.ZERO)
-                health to monthSpent
+                val pStats = runCatching {
+                    vm.store.queryPlanCompletionStats(window.from, window.to)
+                }.getOrNull()
+                Triple(health, monthSpent, pStats)
             }
             if (vm.store.currentEpoch() == expectedEpoch) {
                 finance = nextFinance
                 prevFinance = nextPrevFinance
                 accountHealth = nextHealth
+                planStats = nextPlanStats
                 currentMonthExpense = nextMonthSpent
                 cashFailure = ""
             }
@@ -492,8 +497,9 @@ private fun AnalyticsOverview(
         val hasTimeData = recordedTime.isNotEmpty() || untimedTime.isNotEmpty()
         val hasActivityData = (activity?.total ?: 0L) > 0L
         val hasFinanceData = cash.isNotEmpty() || !finance?.spending.isNullOrEmpty()
+        val hasPlanStats = planStats != null && (planStats!!.activePlanCount > 0 || planStats!!.evaluatedCount > 0 || planStats!!.netStarlightDelta != 0)
 
-        if (!hasActivityData && !hasTimeData && !hasFinanceData && time != null) {
+        if (!hasActivityData && !hasTimeData && !hasFinanceData && !hasPlanStats && time != null) {
             AtlasEmptyState("这段时间还没有记录", "可以切换日/周/月/年或查看其他日期。", AtlasSymbol.Analysis)
         } else {
             OutlinedCard(Modifier.fillMaxWidth()) {
@@ -574,9 +580,34 @@ private fun AnalyticsOverview(
                             }
                         )
                     }
+                    if (hasPlanStats) {
+                        val ps = planStats!!
+                        if (hasFinanceData || hasTimeData || hasActivityData) HorizontalDivider(color = colors.outlineVariant)
+                        val rateLabel = if (ps.evaluatedCount > 0) "${(ps.completionRate * 100f).toInt()}%" else "进行中"
+                        val netLabel = when {
+                            ps.netStarlightDelta > 0 -> "星辉 +${ps.netStarlightDelta}"
+                            ps.netStarlightDelta < 0 -> "星辉 ${ps.netStarlightDelta}"
+                            else -> null
+                        }
+                        val sub = listOfNotNull(
+                            "完成 ${ps.completedCount}",
+                            if (ps.failedCount > 0) "未完成 ${ps.failedCount}" else null,
+                            if (ps.autoCheckedCount > 0) "自动打卡 ${ps.autoCheckedCount}" else null,
+                            if (ps.excusedCount + ps.graceWaivedCount > 0) "请假/免扣 ${ps.excusedCount + ps.graceWaivedCount}" else null,
+                            netLabel
+                        ).joinToString(" · ")
+                        OverviewSummaryRow(
+                            symbol = AtlasSymbol.Plan,
+                            title = "计划达成",
+                            primaryValue = rateLabel,
+                            subtitle = sub.ifBlank { "${ps.activePlanCount} 个活跃计划" },
+                            expanded = false,
+                            onClick = {}
+                        )
+                    }
                     val metricCount = remember(state.objects) { state.objects.count { it.s("type") == "METRIC" && it.optInt("archived") == 0 } }
                     if (metricCount >= 2) {
-                        if (hasFinanceData || hasTimeData || hasActivityData) HorizontalDivider(color = colors.outlineVariant)
+                        if (hasFinanceData || hasTimeData || hasActivityData || hasPlanStats) HorizontalDivider(color = colors.outlineVariant)
                         OverviewSummaryRow(
                             symbol = AtlasSymbol.Star,
                             title = "星图双轴关联",

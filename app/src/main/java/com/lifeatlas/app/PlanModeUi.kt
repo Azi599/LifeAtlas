@@ -1,5 +1,6 @@
 package com.lifeatlas.app
 
+import android.app.TimePickerDialog
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateIntAsState
 import androidx.compose.animation.core.tween
@@ -36,6 +37,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import org.json.JSONObject
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -45,6 +47,8 @@ private val ledgerTimeFmt = DateTimeFormatter.ofPattern("MM-dd HH:mm")
 
 internal fun LazyListScope.planModeItems(
     workspace: PlanWorkspaceData,
+    metrics: List<JSONObject>,
+    reminders: List<JSONObject>,
     subTab: String,
     onSubTabChange: (String) -> Unit,
     expandedPlanId: String?,
@@ -53,6 +57,10 @@ internal fun LazyListScope.planModeItems(
     onTogglePlan: (String) -> Unit,
     onFailPlan: (String) -> Unit,
     onMakeupFailed: (String, String) -> Unit,
+    onExcuseFailed: (String, String) -> Unit,
+    onFreezePlan: (String, String) -> Unit,
+    onSetGlobalVacation: (String) -> Unit,
+    onDismissCatchUp: () -> Unit,
     onEditPlan: (AtlasPlan) -> Unit,
     onToggleEnabled: (AtlasPlan, Boolean) -> Unit,
     onDeletePlan: (String) -> Unit,
@@ -65,6 +73,9 @@ internal fun LazyListScope.planModeItems(
 ) {
     val today = LocalDate.now()
     val todayStr = today.toString()
+    val metricMap = metrics.associateBy { it.s("id") }
+    val reminderMap = reminders.associateBy { it.s("id") }
+
     val activePlans = workspace.plans.filter { !it.archived && it.enabled }
     val todayPlans = activePlans.filter { plan ->
         when (plan.kind) {
@@ -73,36 +84,54 @@ internal fun LazyListScope.planModeItems(
             PlanKind.ONCE -> {
                 val done = PlanEngine.isCompletedForDate(plan, today)
                 val failed = PlanEngine.isFailedForDate(plan, today)
-                // 单次计划：今天/近期未完成，或今天刚完成/刚失败均展示在今日视图
-                plan.targetDate <= todayStr || !done && !failed
+                plan.targetDate <= todayStr || (!done && !failed)
             }
         }
     }
     val todayDoneCount = todayPlans.count { PlanEngine.isCompletedForDate(it, today) }
     val maxStreak = activePlans.maxOfOrNull { PlanEngine.currentStreak(it, today) } ?: 0
+    val graceAvailable = workspace.hasMonthlyGraceAvailable(today)
+    val vacationActive = workspace.isVacationActive(today)
 
-    // 近期 7 天内可补记的逾期/漏卡条目
+    // 近期 7 天内可补记或转请假的漏卡条目
     val recentFailedMakeup = activePlans.flatMap { plan ->
         val cutoff = today.minusDays(7).toString()
         plan.failedPeriods.filter { pk -> pk >= cutoff && pk !in plan.completedPeriods }
             .map { pk -> plan to pk }
-    }.sortedByDescending { it.second }.take(5)
+    }.sortedByDescending { it.second }.take(6)
 
     item("plan-starlight-hero") {
         StarlightHeroCard(
             points = workspace.points,
             todayDone = todayDoneCount,
             todayTotal = todayPlans.size,
-            maxStreak = maxStreak
+            maxStreak = maxStreak,
+            graceAvailable = graceAvailable,
+            vacationActive = vacationActive,
+            vacationUntil = workspace.vacationUntilDate,
+            busy = busy,
+            onSetGlobalVacation = onSetGlobalVacation
         )
     }
 
-    if (recentFailedMakeup.isNotEmpty()) {
+    val catchUp = workspace.catchUpSummary
+    if (catchUp != null && catchUp.hasVisibleContent) {
+        item("plan-catchup-summary") {
+            CatchUpSummaryCard(
+                summary = catchUp,
+                busy = busy,
+                onMakeup = onMakeupFailed,
+                onExcuse = onExcuseFailed,
+                onDismiss = onDismissCatchUp
+            )
+        }
+    } else if (recentFailedMakeup.isNotEmpty()) {
         item("plan-recent-failed") {
             RecentFailedMakeupCard(
                 items = recentFailedMakeup,
                 busy = busy,
-                onMakeup = onMakeupFailed
+                onMakeup = onMakeupFailed,
+                onExcuse = onExcuseFailed
             )
         }
     }
@@ -136,6 +165,9 @@ internal fun LazyListScope.planModeItems(
                     items(pendingToday, key = { "today-pending-${it.id}" }) { plan ->
                         PlanItemCard(
                             plan = plan,
+                            workspace = workspace,
+                            linkedMetric = metricMap[plan.linkedMetricId],
+                            linkedReminder = reminderMap[plan.reminderId],
                             today = today,
                             expanded = expandedPlanId == plan.id,
                             celebrating = celebratingPlanId == plan.id,
@@ -143,6 +175,7 @@ internal fun LazyListScope.planModeItems(
                             onExpand = { onExpandPlan(if (expandedPlanId == plan.id) null else plan.id) },
                             onToggle = { onTogglePlan(plan.id) },
                             onFail = { onFailPlan(plan.id) },
+                            onFreeze = { until -> onFreezePlan(plan.id, until) },
                             onEdit = { onEditPlan(plan) },
                             onDelete = { onDeletePlan(plan.id) }
                         )
@@ -155,6 +188,9 @@ internal fun LazyListScope.planModeItems(
                     items(completedToday, key = { "today-done-${it.id}" }) { plan ->
                         PlanItemCard(
                             plan = plan,
+                            workspace = workspace,
+                            linkedMetric = metricMap[plan.linkedMetricId],
+                            linkedReminder = reminderMap[plan.reminderId],
                             today = today,
                             expanded = expandedPlanId == plan.id,
                             celebrating = celebratingPlanId == plan.id,
@@ -162,6 +198,7 @@ internal fun LazyListScope.planModeItems(
                             onExpand = { onExpandPlan(if (expandedPlanId == plan.id) null else plan.id) },
                             onToggle = { onTogglePlan(plan.id) },
                             onFail = { onFailPlan(plan.id) },
+                            onFreeze = { until -> onFreezePlan(plan.id, until) },
                             onEdit = { onEditPlan(plan) },
                             onDelete = { onDeletePlan(plan.id) }
                         )
@@ -174,6 +211,9 @@ internal fun LazyListScope.planModeItems(
                     items(failedToday, key = { "today-fail-${it.id}" }) { plan ->
                         PlanItemCard(
                             plan = plan,
+                            workspace = workspace,
+                            linkedMetric = metricMap[plan.linkedMetricId],
+                            linkedReminder = reminderMap[plan.reminderId],
                             today = today,
                             expanded = expandedPlanId == plan.id,
                             celebrating = celebratingPlanId == plan.id,
@@ -181,6 +221,7 @@ internal fun LazyListScope.planModeItems(
                             onExpand = { onExpandPlan(if (expandedPlanId == plan.id) null else plan.id) },
                             onToggle = { onTogglePlan(plan.id) },
                             onFail = { onFailPlan(plan.id) },
+                            onFreeze = { until -> onFreezePlan(plan.id, until) },
                             onEdit = { onEditPlan(plan) },
                             onDelete = { onDeletePlan(plan.id) }
                         )
@@ -202,9 +243,12 @@ internal fun LazyListScope.planModeItems(
                 items(all, key = { "all-plan-${it.id}" }) { plan ->
                     PlanManageCard(
                         plan = plan,
+                        linkedMetric = metricMap[plan.linkedMetricId],
+                        linkedReminder = reminderMap[plan.reminderId],
                         today = today,
                         busy = busy,
                         onToggleEnabled = { en -> onToggleEnabled(plan, en) },
+                        onFreeze = { until -> onFreezePlan(plan.id, until) },
                         onEdit = { onEditPlan(plan) },
                         onDelete = { onDeletePlan(plan.id) }
                     )
@@ -213,7 +257,6 @@ internal fun LazyListScope.planModeItems(
         }
 
         else -> {
-            // 星辉兑换 + 积分账本
             item("reward-header") {
                 Row(
                     Modifier.fillMaxWidth(),
@@ -259,18 +302,19 @@ internal fun LazyListScope.planModeItems(
             }
 
             item("ledger-header") {
-                AtlasSectionTitle("星辉流水账本")
+                val totalCount = workspace.ledgerTotalCount.coerceAtLeast(workspace.ledger.size)
+                AtlasSectionTitle(if (totalCount > 0) "星辉流水账本（完整保存 · 共 $totalCount 条）" else "星辉流水账本")
             }
             if (workspace.ledger.isEmpty()) {
                 item("ledger-empty") {
                     AtlasEmptyState(
                         "还没有星辉流水",
-                        "完成或结算第一条计划后，每一次星辉增减都会清晰记录在这里。",
+                        "完成或结算第一条计划后，每一次星辉增减都会完整永久记录在这里。",
                         AtlasSymbol.Star
                     )
                 }
             } else {
-                items(workspace.ledger.take(50), key = { "ledger-${it.id}" }) { entry ->
+                items(workspace.ledger, key = { "ledger-${it.id}" }) { entry ->
                     StarlightLedgerRow(entry)
                 }
             }
@@ -283,16 +327,24 @@ private fun StarlightHeroCard(
     points: Int,
     todayDone: Int,
     todayTotal: Int,
-    maxStreak: Int
+    maxStreak: Int,
+    graceAvailable: Boolean,
+    vacationActive: Boolean,
+    vacationUntil: String,
+    busy: Boolean,
+    onSetGlobalVacation: (String) -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
     val tokens = LocalAtlasTokens.current
+    val context = LocalContext.current
     val (rank, progress) = remember(points) { resolveStarlightRank(points) }
     val animatedPoints by animateIntAsState(
         targetValue = points,
         animationSpec = tween(260),
         label = "starlight-points"
     )
+    var vacationDialogOpen by remember { mutableStateOf(false) }
+
     OutlinedCard(Modifier.fillMaxWidth().testTag("plan-starlight-hero")) {
         Column(
             Modifier
@@ -312,11 +364,7 @@ private fun StarlightHeroCard(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         AtlasGlyph(AtlasSymbol.Star, colors.primary, size = 16.dp, accentFill = true)
-                        Text(
-                            rank.title,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = colors.primary
-                        )
+                        Text(rank.title, style = MaterialTheme.typography.labelLarge, color = colors.primary)
                     }
                     Row(
                         verticalAlignment = Alignment.Bottom,
@@ -334,11 +382,7 @@ private fun StarlightHeroCard(
                             modifier = Modifier.padding(bottom = 6.dp)
                         )
                     }
-                    Text(
-                        rank.subtitle,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.onSurfaceVariant
-                    )
+                    Text(rank.subtitle, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                 }
                 Column(
                     horizontalAlignment = Alignment.End,
@@ -368,6 +412,40 @@ private fun StarlightHeroCard(
                             )
                         }
                     }
+                }
+            }
+
+            // 护航与请假状态栏
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (graceAvailable) colors.secondaryContainer.copy(alpha = 0.72f) else colors.surfaceContainerHigh
+                ) {
+                    Text(
+                        text = if (graceAvailable) "本月免扣盾 1/1" else "本月免扣盾已用",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (graceAvailable) colors.onSecondaryContainer else colors.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (vacationActive) colors.tertiaryContainer else colors.surfaceContainerLow,
+                    border = BorderStroke(1.dp, if (vacationActive) colors.tertiary else tokens.controlBorder),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(enabled = !busy, role = Role.Button) { vacationDialogOpen = true }
+                ) {
+                    Text(
+                        text = if (vacationActive) "休假护航至 ${vacationUntil.removePrefix("${LocalDate.now().year}-")}" else "请假 / 休假",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (vacationActive) colors.onTertiaryContainer else colors.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
                 }
             }
 
@@ -401,52 +479,200 @@ private fun StarlightHeroCard(
             }
         }
     }
+
+    if (vacationDialogOpen) {
+        val today = LocalDate.now()
+        AlertDialog(
+            onDismissRequest = { vacationDialogOpen = false },
+            shape = MaterialTheme.shapes.large,
+            containerColor = colors.surface,
+            title = { Text("请假 / 休假模式") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "出差、生病或需要彻底放空时，开启休假模式期间所有计划自动豁免、不扣星辉且保住连胜记录。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurfaceVariant
+                    )
+                    if (vacationActive) {
+                        Text("当前已开启休假至 $vacationUntil", style = MaterialTheme.typography.labelLarge, color = colors.primary)
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(
+                            onClick = { vacationDialogOpen = false; onSetGlobalVacation(today.toString()) },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                        ) { Text("仅今天") }
+                        FilledTonalButton(
+                            onClick = { vacationDialogOpen = false; onSetGlobalVacation(today.plusDays(2).toString()) },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                        ) { Text("3 天") }
+                        FilledTonalButton(
+                            onClick = { vacationDialogOpen = false; onSetGlobalVacation(today.plusDays(6).toString()) },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                        ) { Text("7 天") }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            vacationDialogOpen = false
+                            pickDate(context, vacationUntil.ifBlank { today.plusDays(3).toString() }) { picked ->
+                                onSetGlobalVacation(picked)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("自定义休假截止日期") }
+                }
+            },
+            confirmButton = {
+                if (vacationActive) {
+                    TextButton(onClick = { vacationDialogOpen = false; onSetGlobalVacation("") }) {
+                        Text("立即结束休假")
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { vacationDialogOpen = false }) { Text("关闭") }
+            }
+        )
+    }
 }
 
+/** 多日未打开或自然结算后的温和「这几天小结」卡片。 */
 @Composable
-private fun RecentFailedMakeupCard(
-    items: List<Pair<AtlasPlan, String>>,
+private fun CatchUpSummaryCard(
+    summary: PlanCatchUpSummary,
     busy: Boolean,
-    onMakeup: (String, String) -> Unit
+    onMakeup: (String, String) -> Unit,
+    onExcuse: (String, String) -> Unit,
+    onDismiss: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
+    val tokens = LocalAtlasTokens.current
+    val actionableItems = summary.items.filter { it.status == PlanPeriodStatus.FAILED }.take(4)
+
     OutlinedCard(
-        Modifier.fillMaxWidth(),
-        border = BorderStroke(1.dp, colors.error.copy(alpha = 0.35f))
+        Modifier.fillMaxWidth().testTag("plan-catchup-card"),
+        border = BorderStroke(1.dp, colors.primary.copy(alpha = 0.28f))
     ) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .background(colors.surfaceContainerLow.copy(alpha = 0.65f))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             Row(
+                Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Box(Modifier.size(7.dp).background(colors.error, CircleShape))
-                Text(
-                    "近期有 ${items.size} 项未完成已扣星辉（如实际已完成可补记）",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = colors.error
-                )
-            }
-            items.forEach { (plan, periodKey) ->
                 Row(
-                    Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    AtlasDualPillAccent(height = 14.dp)
+                    Text("这几天小结", style = MaterialTheme.typography.titleSmall, color = colors.onSurface)
+                }
+                TextButton(
+                    onClick = onDismiss,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    modifier = Modifier.heightIn(min = 32.dp)
+                ) {
+                    Text("知道了", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+
+            val notes = buildList {
+                if (summary.graceWaivedCount > 0) add("本月免扣盾已自动挡掉 ${summary.graceWaivedCount} 次漏卡")
+                if (summary.deductedTotal > 0) add("本次温和结算共扣 ${summary.deductedTotal} 星辉（如当时在忙可一键请假返还或补记）")
+                if (summary.cappedWaivedCount > 0) add("其余 ${summary.cappedWaivedCount} 次已自动封顶免扣，重新出发就好")
+            }.joinToString("；")
+            if (notes.isNotBlank()) {
+                Text(notes, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            }
+
+            actionableItems.forEach { item ->
+                HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.55f))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     Column(Modifier.weight(1f)) {
-                        Text(plan.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(item.planTitle, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
-                            "$periodKey · 已扣 ${plan.penaltyPoints} 星辉",
+                            "${item.periodKey} · 扣 ${item.deductedPoints} 星辉",
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.onSurfaceVariant
                         )
                     }
                     TextButton(
                         enabled = !busy,
-                        onClick = { onMakeup(plan.id, periodKey) },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                    ) {
-                        Text("补记完成")
+                        onClick = { onExcuse(item.planId, item.periodKey) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        colors = ButtonDefaults.textButtonColors(contentColor = tokens.irisAccent)
+                    ) { Text("请假返还") }
+                    TextButton(
+                        enabled = !busy,
+                        onClick = { onMakeup(item.planId, item.periodKey) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) { Text("补记") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecentFailedMakeupCard(
+    items: List<Pair<AtlasPlan, String>>,
+    busy: Boolean,
+    onMakeup: (String, String) -> Unit,
+    onExcuse: (String, String) -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    OutlinedCard(
+        Modifier.fillMaxWidth(),
+        border = BorderStroke(1.dp, colors.outlineVariant)
+    ) {
+        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                AtlasDualPillAccent(height = 13.dp)
+                Text(
+                    "近期有 ${items.size} 项未完成记录（支持补记完成或转为请假）",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.onSurface
+                )
+            }
+            items.forEach { (plan, periodKey) ->
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(plan.title, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            "$periodKey · 扣 ${plan.penaltyPoints} 星辉",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant
+                        )
                     }
+                    TextButton(
+                        enabled = !busy,
+                        onClick = { onExcuse(plan.id, periodKey) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) { Text("请假返还") }
+                    TextButton(
+                        enabled = !busy,
+                        onClick = { onMakeup(plan.id, periodKey) },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    ) { Text("补记") }
                 }
             }
         }
@@ -456,6 +682,9 @@ private fun RecentFailedMakeupCard(
 @Composable
 private fun PlanItemCard(
     plan: AtlasPlan,
+    workspace: PlanWorkspaceData,
+    linkedMetric: JSONObject?,
+    linkedReminder: JSONObject?,
     today: LocalDate,
     expanded: Boolean,
     celebrating: Boolean,
@@ -463,6 +692,7 @@ private fun PlanItemCard(
     onExpand: () -> Unit,
     onToggle: () -> Unit,
     onFail: () -> Unit,
+    onFreeze: (String) -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -471,17 +701,28 @@ private fun PlanItemCard(
     val haptics = rememberAtlasHaptics()
     val done = remember(plan, today) { PlanEngine.isCompletedForDate(plan, today) }
     val failed = remember(plan, today) { PlanEngine.isFailedForDate(plan, today) }
+    val frozen = remember(plan, workspace, today) { PlanEngine.isProtectedForDate(plan, workspace, today) }
     val weeklyCount = remember(plan, today) { PlanEngine.weeklyCountForDate(plan, today) }
     val streak = remember(plan, today) { PlanEngine.currentStreak(plan, today) }
 
-    val metaLine = remember(plan, today, weeklyCount, streak) {
+    val linkedMetricTitle = linkedMetric?.s("title").orEmpty()
+    val linkedMetricUnit = linkedMetric?.let { runCatching { JSONObject(it.s("config", "{}")).s("unit") }.getOrDefault("") }.orEmpty()
+    val autoRuleText = remember(plan, linkedMetricTitle, linkedMetricUnit) {
+        if (plan.hasMetricLink) plan.autoRuleLabel(linkedMetricTitle, linkedMetricUnit) else ""
+    }
+    val alarmClock = linkedReminder?.takeIf { it.optInt("enabled", 1) == 1 }?.s("local_time")?.take(5).orEmpty()
+
+    val metaLine = remember(plan, today, weeklyCount, streak, frozen, autoRuleText, alarmClock) {
         listOfNotNull(
             when (plan.kind) {
                 PlanKind.ONCE -> if (plan.targetDate == today.toString()) "今日截止" else "截止 ${plan.targetDate}"
                 PlanKind.DAILY -> "每日计划"
                 PlanKind.WEEKLY -> "本周 $weeklyCount / ${plan.weeklyTarget} 次"
             },
+            if (frozen) "请假保连胜" else null,
             if (streak >= 2) "连胜 $streak" else null,
+            if (alarmClock.isNotBlank()) "闹铃 $alarmClock" else null,
+            autoRuleText.takeIf(String::isNotBlank),
             plan.note.takeIf(String::isNotBlank)
         ).joinToString(" · ")
     }
@@ -496,7 +737,6 @@ private fun PlanItemCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // 左侧大号打卡按钮（48dp 触控区）
                 Box(
                     modifier = Modifier
                         .size(44.dp)
@@ -519,9 +759,7 @@ private fun PlanItemCard(
                             Modifier
                                 .size(34.dp)
                                 .clip(CircleShape)
-                                .background(
-                                    if (weeklyCount > 0) colors.primaryContainer else colors.surfaceContainerLow
-                                )
+                                .background(if (weeklyCount > 0) colors.primaryContainer else colors.surfaceContainerLow)
                                 .border(
                                     width = 1.5.dp,
                                     color = if (weeklyCount > 0) colors.primary else tokens.controlBorder,
@@ -544,6 +782,7 @@ private fun PlanItemCard(
                                     when {
                                         done -> colors.primary
                                         failed -> colors.errorContainer
+                                        frozen -> colors.tertiaryContainer
                                         else -> Color.Transparent
                                     }
                                 )
@@ -552,6 +791,7 @@ private fun PlanItemCard(
                                     color = when {
                                         done -> colors.primary
                                         failed -> colors.error
+                                        frozen -> colors.tertiary
                                         else -> tokens.controlBorder
                                     },
                                     shape = CircleShape
@@ -561,6 +801,7 @@ private fun PlanItemCard(
                             when {
                                 done -> AtlasGlyph(AtlasSymbol.Check, colors.onPrimary, size = 16.dp)
                                 failed -> AtlasGlyph(AtlasSymbol.Close, colors.error, size = 14.dp)
+                                frozen -> Text("假", style = MaterialTheme.typography.labelSmall, color = colors.onTertiaryContainer)
                             }
                         }
                     }
@@ -584,13 +825,12 @@ private fun PlanItemCard(
                             text = metaLine,
                             style = MaterialTheme.typography.bodySmall,
                             color = if (failed && !done) colors.error else colors.onSurfaceVariant,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
 
-                // 右侧奖惩星辉微标
                 Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
                         "+${plan.rewardPoints}",
@@ -621,28 +861,32 @@ private fun PlanItemCard(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (!failed) {
-                            TextButton(
-                                enabled = !busy,
-                                onClick = {
-                                    haptics()
-                                    onFail()
-                                },
-                                colors = ButtonDefaults.textButtonColors(contentColor = colors.error),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                            ) {
-                                Text(if (plan.penaltyPoints > 0) "未完成 (-${plan.penaltyPoints})" else "记为未完成")
+                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            if (!failed) {
+                                TextButton(
+                                    enabled = !busy,
+                                    onClick = { haptics(); onFail() },
+                                    colors = ButtonDefaults.textButtonColors(contentColor = colors.error),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text(if (plan.penaltyPoints > 0) "未完成 (-${plan.penaltyPoints})" else "未完成")
+                                }
+                            } else {
+                                TextButton(
+                                    enabled = !busy,
+                                    onClick = { haptics(); onToggle() },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                ) { Text("改判完成") }
                             }
-                        } else {
                             TextButton(
                                 enabled = !busy,
                                 onClick = {
                                     haptics()
-                                    onToggle()
+                                    if (plan.isFrozenOn(today)) onFreeze("") else onFreeze(today.plusDays(2).toString())
                                 },
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                             ) {
-                                Text("改判完成")
+                                Text(if (plan.isFrozenOn(today)) "恢复打卡" else "请假3天")
                             }
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -668,14 +912,21 @@ private fun PlanItemCard(
 @Composable
 private fun PlanManageCard(
     plan: AtlasPlan,
+    linkedMetric: JSONObject?,
+    linkedReminder: JSONObject?,
     today: LocalDate,
     busy: Boolean,
     onToggleEnabled: (Boolean) -> Unit,
+    onFreeze: (String) -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
     val streak = remember(plan, today) { PlanEngine.currentStreak(plan, today) }
+    val metricTitle = linkedMetric?.s("title").orEmpty()
+    val metricUnit = linkedMetric?.let { runCatching { JSONObject(it.s("config", "{}")).s("unit") }.getOrDefault("") }.orEmpty()
+    val alarmClock = linkedReminder?.takeIf { it.optInt("enabled", 1) == 1 }?.s("local_time")?.take(5).orEmpty()
+
     OutlinedCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
@@ -690,7 +941,10 @@ private fun PlanManageCard(
                             plan.kind.label,
                             if (plan.kind == PlanKind.WEEKLY) "每周 ${plan.weeklyTarget} 次" else null,
                             if (plan.kind == PlanKind.ONCE) "截止 ${plan.targetDate}" else "始于 ${plan.targetDate}",
-                            "完成 +${plan.rewardPoints} / 未完成 -${plan.penaltyPoints}",
+                            "+${plan.rewardPoints} / -${plan.penaltyPoints}",
+                            if (plan.isFrozenOn(today)) "请假至 ${plan.frozenUntilDate}" else null,
+                            if (alarmClock.isNotBlank()) "闹铃 $alarmClock" else null,
+                            if (plan.hasMetricLink) plan.autoRuleLabel(metricTitle, metricUnit) else null,
                             if (streak > 0) "连胜 $streak" else null
                         ).joinToString(" · "),
                         style = MaterialTheme.typography.bodySmall,
@@ -700,6 +954,10 @@ private fun PlanManageCard(
                 Switch(checked = plan.enabled, enabled = !busy, onCheckedChange = onToggleEnabled)
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(
+                    enabled = !busy,
+                    onClick = { if (plan.isFrozenOn(today)) onFreeze("") else onFreeze(today.plusDays(2).toString()) }
+                ) { Text(if (plan.isFrozenOn(today)) "结束请假" else "请假3天") }
                 TextButton(enabled = !busy, onClick = onEdit) { Text("编辑") }
                 TextButton(
                     enabled = !busy,
@@ -749,10 +1007,7 @@ private fun StarlightRewardCard(
             }
             FilledTonalButton(
                 enabled = affordable && !busy,
-                onClick = {
-                    haptics()
-                    onRedeem()
-                },
+                onClick = { haptics(); onRedeem() },
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
             ) { Text("兑换") }
             AtlasIconButton(AtlasSymbol.Delete, "删除心愿", onDelete, enabled = !busy)
@@ -783,10 +1038,19 @@ private fun StarlightLedgerRow(entry: StarlightEntry) {
                     color = colors.onSurfaceVariant
                 )
             }
+            val deltaText = when {
+                entry.delta > 0 -> "+${entry.delta}"
+                entry.delta < 0 -> "${entry.delta}"
+                else -> "0"
+            }
             Text(
-                text = if (entry.delta >= 0) "+${entry.delta}" else "${entry.delta}",
+                text = deltaText,
                 style = MaterialTheme.typography.titleSmall,
-                color = if (entry.delta >= 0) colors.primary else colors.error
+                color = when {
+                    entry.delta > 0 -> colors.primary
+                    entry.delta < 0 -> colors.error
+                    else -> colors.onSurfaceVariant
+                }
             )
         }
     }
@@ -809,7 +1073,7 @@ private fun PlanEmptyWelcomeCard(
             )
             Text("开启你的星辉计划", style = MaterialTheme.typography.titleMedium)
             Text(
-                "每兑现一条计划即可收获「星辉」积分晋升星阶、兑换心愿；若到期未完成，系统会如实扣除星辉。你也可以直接在首页对 AI 说「定个计划……」。",
+                "每兑现一条计划即可收获「星辉」晋升星阶、兑换心愿；支持绑定指标记录自动打卡、开启真闹铃提醒，以及请假护航与每月首次漏卡免扣。",
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.onSurfaceVariant
             )
@@ -854,15 +1118,31 @@ private fun PlanEmptyWelcomeCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun PlanEditorDialog(
     initial: AtlasPlan?,
+    metrics: List<JSONObject>,
+    reminders: List<JSONObject>,
     onDismiss: () -> Unit,
-    onSave: (AtlasPlan) -> Unit
+    onSave: (plan: AtlasPlan, reminderEnabled: Boolean, reminderTime: String) -> Unit
 ) {
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
     val tokens = LocalAtlasTokens.current
+
+    val initialReminder = remember(initial, reminders) {
+        initial?.reminderId?.takeIf(String::isNotBlank)?.let { rid ->
+            reminders.firstOrNull { it.s("id") == rid }
+        }
+    }
+    val linkableMetrics = remember(metrics) {
+        metrics.filter { m ->
+            val cfg = runCatching { JSONObject(m.s("config", "{}")) }.getOrDefault(JSONObject())
+            m.s("type") == "METRIC" && m.optInt("archived") == 0 && cfg.s("role") != "accountChange"
+        }
+    }
+
     var title by remember { mutableStateOf(initial?.title.orEmpty()) }
     var note by remember { mutableStateOf(initial?.note.orEmpty()) }
     var kind by remember { mutableStateOf(initial?.kind ?: PlanKind.DAILY) }
@@ -871,13 +1151,39 @@ internal fun PlanEditorDialog(
     var rewardText by remember { mutableStateOf((initial?.rewardPoints ?: 20).toString()) }
     var penaltyText by remember { mutableStateOf((initial?.penaltyPoints ?: 15).toString()) }
 
+    // 指标自动打卡绑定
+    var linkedMetricId by remember { mutableStateOf(initial?.linkedMetricId.orEmpty()) }
+    var autoMatchOp by remember {
+        mutableStateOf(
+            initial?.autoMatchOp?.takeIf { it != PlanAutoMatchOp.NONE }
+                ?: if (!initial?.linkedMetricId.isNullOrBlank()) PlanAutoMatchOp.GTE else PlanAutoMatchOp.GTE
+        )
+    }
+    var autoThreshold by remember { mutableStateOf(initial?.autoMatchThreshold.orEmpty()) }
+    var metricPickerOpen by remember { mutableStateOf(false) }
+
+    // 现有闹铃系统绑定
+    var reminderEnabled by remember { mutableStateOf(initialReminder != null && initialReminder.optInt("enabled", 1) == 1) }
+    var reminderTime by remember { mutableStateOf(initialReminder?.s("local_time")?.take(5)?.ifBlank { "21:00" } ?: "21:00") }
+
+    val selectedMetric = remember(linkedMetricId, linkableMetrics) {
+        linkableMetrics.firstOrNull { it.s("id") == linkedMetricId }
+    }
+    val selectedMetricUnit = remember(selectedMetric) {
+        selectedMetric?.let { runCatching { JSONObject(it.s("config", "{}")).s("unit") }.getOrDefault("") }.orEmpty()
+    }
+
     val reward = rewardText.trim().toIntOrNull()
     val penalty = penaltyText.trim().toIntOrNull()
     val weeklyInt = weeklyTarget.trim().toIntOrNull() ?: 3
+    val metricRuleValid = linkedMetricId.isBlank() ||
+        autoMatchOp == PlanAutoMatchOp.ANY ||
+        autoThreshold.trim().toBigDecimalOrNull() != null
     val valid = title.trim().isNotBlank() &&
         reward != null && reward in 1..5000 &&
         penalty != null && penalty in 0..5000 &&
-        (kind != PlanKind.WEEKLY || weeklyInt in 1..7)
+        (kind != PlanKind.WEEKLY || weeklyInt in 1..7) &&
+        metricRuleValid
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -892,7 +1198,7 @@ internal fun PlanEditorDialog(
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
-                    label = { Text("计划名称（如 23 点前入睡 / 跑 5 公里）") },
+                    label = { Text("计划名称（如 23 点前入睡 / 运动 30 分钟）") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -943,6 +1249,121 @@ internal fun PlanEditorDialog(
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         modifier = Modifier.fillMaxWidth()
                     )
+                }
+
+                // 指标联动自动打卡区块
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = colors.surfaceContainerLow,
+                    border = BorderStroke(1.dp, tokens.controlBorder)
+                ) {
+                    Column(Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("自动打卡联动（可选）", style = MaterialTheme.typography.labelLarge)
+                                Text(
+                                    selectedMetric?.s("title")?.let { "已绑定「$it」" } ?: "记入时间轴满足条件时自动打卡",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.onSurfaceVariant
+                                )
+                            }
+                            TextButton(
+                                onClick = { metricPickerOpen = !metricPickerOpen },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text(if (selectedMetric != null) "更换指标" else "绑定指标")
+                            }
+                        }
+                        if (metricPickerOpen) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                FilterChip(
+                                    selected = linkedMetricId.isBlank(),
+                                    onClick = { linkedMetricId = ""; metricPickerOpen = false },
+                                    label = { Text("不绑定") }
+                                )
+                                linkableMetrics.take(18).forEach { m ->
+                                    val mid = m.s("id")
+                                    FilterChip(
+                                        selected = linkedMetricId == mid,
+                                        onClick = {
+                                            linkedMetricId = mid
+                                            metricPickerOpen = false
+                                        },
+                                        label = { Text(m.s("title"), maxLines = 1) }
+                                    )
+                                }
+                            }
+                        }
+                        if (linkedMetricId.isNotBlank()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                listOf(PlanAutoMatchOp.ANY, PlanAutoMatchOp.GTE, PlanAutoMatchOp.LTE).forEach { op ->
+                                    FilterChip(
+                                        selected = autoMatchOp == op,
+                                        onClick = { autoMatchOp = op },
+                                        label = { Text(op.symbol.ifBlank { op.label }) }
+                                    )
+                                }
+                            }
+                            if (autoMatchOp != PlanAutoMatchOp.ANY) {
+                                val unitSuffix = if (selectedMetricUnit == "CNY") "元" else selectedMetricUnit
+                                OutlinedTextField(
+                                    value = autoThreshold,
+                                    onValueChange = { s -> autoThreshold = s.filter { it.isDigit() || it == '.' || it == '-' } },
+                                    label = { Text("达标阈值${if (unitSuffix.isNotBlank()) "（单位：$unitSuffix）" else ""}") },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 闹铃提醒区块（直接接入系统真闹铃）
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = colors.surfaceContainerLow,
+                    border = BorderStroke(1.dp, tokens.controlBorder)
+                ) {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("真闹铃提醒", style = MaterialTheme.typography.labelLarge)
+                            Text(
+                                if (reminderEnabled) "每天/到期 $reminderTime 准时响铃" else "开启后自动加入系统闹铃提醒",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.onSurfaceVariant
+                            )
+                        }
+                        if (reminderEnabled) {
+                            TextButton(
+                                onClick = {
+                                    val parts = reminderTime.split(":")
+                                    val h = parts.getOrNull(0)?.toIntOrNull()?.coerceIn(0, 23) ?: 21
+                                    val m = parts.getOrNull(1)?.toIntOrNull()?.coerceIn(0, 59) ?: 0
+                                    TimePickerDialog(context, { _, hh, mm ->
+                                        reminderTime = "${hh.toString().padStart(2, '0')}:${mm.toString().padStart(2, '0')}"
+                                    }, h, m, true).show()
+                                }
+                            ) { Text(reminderTime) }
+                        }
+                        Switch(checked = reminderEnabled, onCheckedChange = { reminderEnabled = it })
+                    }
                 }
 
                 // 奖惩星辉预设档位
@@ -1013,6 +1434,7 @@ internal fun PlanEditorDialog(
             Button(
                 enabled = valid,
                 onClick = {
+                    val effectiveOp = if (linkedMetricId.isBlank()) PlanAutoMatchOp.NONE else autoMatchOp
                     val saved = (initial ?: AtlasPlan(id = uid(), title = title.trim())).copy(
                         title = title.trim(),
                         note = note.trim(),
@@ -1020,9 +1442,12 @@ internal fun PlanEditorDialog(
                         targetDate = targetDate,
                         weeklyTarget = weeklyInt.coerceIn(1, 7),
                         rewardPoints = reward!!,
-                        penaltyPoints = penalty!!
+                        penaltyPoints = penalty!!,
+                        linkedMetricId = linkedMetricId,
+                        autoMatchOp = effectiveOp,
+                        autoMatchThreshold = if (effectiveOp == PlanAutoMatchOp.ANY || effectiveOp == PlanAutoMatchOp.NONE) "" else autoThreshold.trim()
                     )
-                    onSave(saved)
+                    onSave(saved, reminderEnabled, reminderTime)
                 }
             ) { Text("保存") }
         },

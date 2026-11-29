@@ -1,10 +1,12 @@
 package com.lifeatlas.app
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -170,6 +172,13 @@ internal fun SettingsHome(
                                         "dark" -> "深色"
                                         else -> "跟随系统"
                                     }
+                                    "data" -> state.integrityReport?.let { rep ->
+                                        when {
+                                            rep.failCount > 0 -> "发现 ${rep.failCount} 项口径异常，点击查看"
+                                            rep.warnCount > 0 -> "发现 ${rep.warnCount} 项数据提醒"
+                                            else -> "数据一致性自检正常"
+                                        }
+                                    }
                                     "update" -> when (updateState) {
                                         is AppUpdateState.Available -> "发现新版本 v${updateState.release.versionName}"
                                         is AppUpdateState.ReadyToInstall -> "新版本 v${updateState.release.versionName} 已就绪"
@@ -247,7 +256,7 @@ fun SettingsPanel(
         "recurring" -> RecurringBudgetPanel(vm, activeAccountNames)
         "appearance" -> ThemeEditor(vm)
         "ai" -> AiSettings(vm, onAiSaved)
-        "data" -> DataSettings(vm, onExport, onExportArchive, onCsv, onErrors, onRestore)
+        "data" -> DataSettings(vm, state.integrityReport, onExport, onExportArchive, onCsv, onErrors, onRestore)
         "files" -> WorkspaceFilesPanel(vm, state.datasetEpoch, onOpenRecords, onOpenReport = onOpenReport)
         "workflow" -> {
             val colors = MaterialTheme.colorScheme
@@ -859,6 +868,7 @@ private data class AiPreset(val name: String, val endpoint: String, val model: S
 @Composable
 private fun DataSettings(
     vm: AtlasModel,
+    integrity: DataIntegrityReport?,
     onExport: (Boolean) -> Unit,
     onExportArchive: () -> Unit,
     onCsv: () -> Unit,
@@ -870,6 +880,80 @@ private fun DataSettings(
     var showRecovery by rememberSaveable { mutableStateOf(false) }
     var recovery by rememberSaveable { mutableStateOf<String?>(null) }
     Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                AtlasSectionTitle("数据一致性自检")
+                TextButton(
+                    onClick = { vm.runDataIntegrityCheck(silent = false) },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                    modifier = Modifier.heightIn(min = 34.dp)
+                ) {
+                    Text("立即自检")
+                }
+            }
+            OutlinedCard(
+                Modifier.fillMaxWidth(),
+                border = BorderStroke(
+                    1.dp,
+                    when {
+                        integrity == null -> tokens.controlBorder
+                        integrity.failCount > 0 -> colors.error.copy(alpha = 0.55f)
+                        integrity.warnCount > 0 -> colors.tertiary.copy(alpha = 0.5f)
+                        else -> colors.primary.copy(alpha = 0.35f)
+                    }
+                )
+            ) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (integrity == null) {
+                        Text("正在准备自检结果，也可点击右上角立即核对。", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    } else {
+                        val headerColor = when {
+                            integrity.failCount > 0 -> colors.error
+                            integrity.warnCount > 0 -> colors.tertiary
+                            else -> if (tokens.dark) Color(0xFF5CE0A4) else Color(0xFF1B8A5A)
+                        }
+                        Text(integrity.headline, style = MaterialTheme.typography.titleSmall, color = headerColor)
+                        integrity.items.forEach { item ->
+                            val itemColor = when (item.status) {
+                                IntegrityCheckStatus.PASS -> if (tokens.dark) Color(0xFF5CE0A4) else Color(0xFF1B8A5A)
+                                IntegrityCheckStatus.WARN -> colors.tertiary
+                                IntegrityCheckStatus.FAIL -> colors.error
+                            }
+                            val tag = when (item.status) {
+                                IntegrityCheckStatus.PASS -> "一致"
+                                IntegrityCheckStatus.WARN -> "提醒"
+                                IntegrityCheckStatus.FAIL -> "异常"
+                            }
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = itemColor.copy(alpha = 0.14f)
+                                ) {
+                                    Text(
+                                        tag,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = itemColor,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                    Text(item.title, style = MaterialTheme.typography.bodyMedium)
+                                    Text(item.detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             AtlasSectionTitle("备份")
             OutlinedCard(Modifier.fillMaxWidth()) {

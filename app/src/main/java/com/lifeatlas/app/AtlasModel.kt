@@ -307,7 +307,8 @@ data class AtlasState(
     val redoSnackbarToken: Int = 0,
     val recurringRules: List<RecurringRule> = emptyList(),
     val monthlyBudgetCny: java.math.BigDecimal? = null,
-    val planWorkspace: PlanWorkspaceData = PlanWorkspaceData()
+    val planWorkspace: PlanWorkspaceData = PlanWorkspaceData(),
+    val integrityReport: DataIntegrityReport? = null
 ) {
     val replyImages: List<DraftImage> get() {
         val sent = pending?.imageUris().orEmpty()
@@ -395,6 +396,7 @@ class AtlasModel(app:Application):AndroidViewModel(app) {
         syncReminders()
         syncDueRecurringRules()
         syncPlanSettlements()
+        runDataIntegrityCheck(silent = true)
     }
     private var activeOAuthCancel: (() -> Unit)? = null
     suspend fun signInWithChatGpt(
@@ -836,73 +838,115 @@ class AtlasModel(app:Application):AndroidViewModel(app) {
         localMutex.withLock {
             runCatching {
                 val today = LocalDate.now()
-                val current = store.planWorkspace()
+                val current = store.planWorkspace(ledgerLimit = 1)
                 if (current.plans.isEmpty()) return@runCatching
-                val settled = PlanEngine.settleExpiredPlans(current, today)
+                val settled = store.settleExpiredPlansDirect(today)
                 if (settled.settledCount > 0 || current.lastSettledDate != today.toString()) {
-                    store.savePlanWorkspaceDirect(settled.workspace)
                     loadMutex.withLock { refreshCommittedState() }
                 }
             }
         }
     }
 
-    fun savePlan(plan: AtlasPlan) = work("保存计划") {
-        val current = store.planWorkspace()
-        val list = current.plans.toMutableList()
-        val idx = list.indexOfFirst { it.id == plan.id }
-        if (idx >= 0) list[idx] = plan else list.add(0, plan)
-        store.savePlanWorkspaceDirect(current.copy(plans = list))
-        obj("message" to "已保存计划「${plan.title}」")
+    fun savePlan(plan: AtlasPlan, reminderEnabled: Boolean? = null, reminderTime: String = "") = work("保存计划") {
+        val finalReminderId = if (reminderEnabled != null) {
+            store.syncPlanReminderDirect(plan, reminderEnabled, reminderTime)
+        } else {
+            plan.reminderId
+        }
+        val saved = plan.copy(reminderId = finalReminderId)
+        store.upsertPlanDirect(saved)
+        if (reminderEnabled != null) syncReminderAlarms()
+        val msg = if (finalReminderId.isNotBlank() && reminderEnabled == true) {
+            "已保存计划「${saved.title}」并开启 $reminderTime 闹铃"
+        } else {
+            "已保存计划「${saved.title}」"
+        }
+        obj("message" to msg)
     }
 
     fun deletePlan(planId: String) = work("删除计划") {
-        val current = store.planWorkspace()
-        val target = current.plans.firstOrNull { it.id == planId }
-        val next = current.plans.filterNot { it.id == planId }
-        store.savePlanWorkspaceDirect(current.copy(plans = next))
-        obj("message" to if (target != null) "已删除计划「${target.title}」" else "已删除计划")
+        val (title, reminderId) = store.deletePlanDirect(planId)
+        if (reminderId.isNotBlank()) {
+            store.deletePlanReminderIfExists(reminderId)
+            syncReminderAlarms()
+        }
+        obj("message" to if (title.isNotBlank()) "已删除计划「$title」" else "已删除计划")
     }
 
     fun toggleOrAdvancePlan(planId: String, onCelebrated: ((String) -> Unit)? = null) = work("更新计划") {
-        val current = store.planWorkspace()
-        val res = PlanEngine.toggleOrAdvancePlan(current, planId, LocalDate.now())
-        store.savePlanWorkspaceDirect(res.workspace)
+        val res = store.toggleOrAdvancePlanDirect(planId, LocalDate.now())
         if (res.celebrated) onCelebrated?.invoke(planId)
         obj("message" to res.message, "notice" to true)
     }
 
     fun markPlanFailed(planId: String) = work("结算未完成") {
-        val current = store.planWorkspace()
-        val res = PlanEngine.markPlanFailed(current, planId, LocalDate.now())
-        store.savePlanWorkspaceDirect(res.workspace)
+        val res = store.markPlanFailedDirect(planId, LocalDate.now())
         obj("message" to res.message, "notice" to true)
     }
 
     fun makeupFailedPlan(planId: String, periodKey: String) = work("补记完成") {
-        val current = store.planWorkspace()
-        val res = PlanEngine.makeupFailedPeriod(current, planId, periodKey)
-        store.savePlanWorkspaceDirect(res.workspace)
+        val res = store.makeupFailedPlanDirect(planId, periodKey)
         obj("message" to res.message, "notice" to true)
     }
 
+    fun excuseFailedPlan(planId: String, periodKey: String) = work("转为请假") {
+        val res = store.excuseFailedPlanDirect(planId, periodKey)
+        obj("message" to res.message, "notice" to true)
+    }
+
+    fun setPlanFrozenUntil(planId: String, untilDate: String) = work("请假设置") {
+        val clean = untilDate.trim()
+        val from = if (clean.isBlank()) "" else LocalDate.now().toString()
+        store.setPlanFrozenUntilDirect(planId, from, clean)
+        val msg = if (clean.isNotBlank()) "已请假冻结至 $clean（期间免扣分、保连胜）" else "已恢复该计划正常打卡"
+        obj("message" to msg, "notice" to true)
+    }
+
+    fun setGlobalVacationUntil(untilDate: String) = work("休假模式") {
+        val clean = untilDate.trim()
+        val from = if (clean.isBlank()) "" else LocalDate.now().toString()
+        store.setGlobalVacationUntilDirect(from, clean)
+        val msg = if (clean.isNotBlank()) "已开启全局休假模式至 $clean（所有计划免扣分、保连胜）" else "已结束全局休假模式"
+        obj("message" to msg, "notice" to true)
+    }
+
+    fun dismissPlanCatchUpSummary() = viewModelScope.launch(Dispatchers.IO) {
+        localMutex.withLock {
+            runCatching {
+                store.dismissCatchUpSummaryDirect()
+                loadMutex.withLock { refreshCommittedState() }
+            }
+        }
+    }
+
+    /**
+     * 后台异步执行运行时数据一致性自检：
+     * - silent = true（启动自检）：健康时完全零打扰；发现口径异常时提示用户前往「我的 → 数据管理」查看；
+     * - silent = false（手动自检）：将最新结果写入状态并弹出反馈。
+     */
+    fun runDataIntegrityCheck(silent: Boolean = false) = viewModelScope.launch(Dispatchers.IO) {
+        val report = runCatching { DataIntegrityChecker.run(store) }.getOrNull() ?: return@launch
+        update { it.copy(integrityReport = report) }
+        if (!silent) {
+            reportNotice(report.headline)
+        } else if (report.hasCriticalFailure) {
+            reportNotice("${report.headline}，请在「我的 → 数据管理」查看详情")
+        }
+    }
+
     fun addStarlightReward(title: String, costPoints: Int, note: String = "") = work("添加心愿") {
-        val current = store.planWorkspace()
-        val reward = StarlightReward(id = uid(), title = title.trim(), costPoints = costPoints, note = note.trim())
-        store.savePlanWorkspaceDirect(current.copy(rewards = listOf(reward) + current.rewards))
+        val reward = store.addStarlightRewardDirect(title, costPoints, note)
         obj("message" to "已添加星辉心愿「${reward.title}」（${reward.costPoints} 星辉）")
     }
 
     fun deleteStarlightReward(rewardId: String) = work("删除心愿") {
-        val current = store.planWorkspace()
-        store.savePlanWorkspaceDirect(current.copy(rewards = current.rewards.filterNot { it.id == rewardId }))
+        store.deleteStarlightRewardDirect(rewardId)
         obj("message" to "已删除心愿奖励")
     }
 
     fun redeemStarlightReward(rewardId: String) = work("兑换心愿") {
-        val current = store.planWorkspace()
-        val res = PlanEngine.redeemReward(current, rewardId)
-        store.savePlanWorkspaceDirect(res.workspace)
+        val res = store.redeemStarlightRewardDirect(rewardId)
         obj("message" to res.message, "notice" to true)
     }
 

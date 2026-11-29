@@ -590,8 +590,13 @@ private fun TimelineEvent(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val flowDirection = remember(row, grouped, note) {
+                        if (grouped || note) RecordFlowDirection.NEUTRAL else resolveRecordFlowDirection(row)
+                    }
+                    val flowColor = semanticFlowColor(flowDirection, tokens, colors)
                     if (visual.symbol != null) {
                         val badgeTint = when (visual.symbol) {
+                            AtlasSymbol.Income, AtlasSymbol.Expense, AtlasSymbol.Swap -> flowColor
                             AtlasSymbol.Change -> colors.tertiary
                             AtlasSymbol.Duration -> tokens.chartPalette.getOrElse(2) { colors.primary }
                             else -> colors.primary
@@ -612,9 +617,9 @@ private fun TimelineEvent(
                     if (!grouped && !note) {
                         Text(
                             displayValue,
-                            Modifier.widthIn(max = 106.dp),
+                            Modifier.widthIn(max = 112.dp),
                             style = MaterialTheme.typography.labelLarge,
-                            color = colors.primary,
+                            color = flowColor,
                             textAlign = TextAlign.End
                         )
                     }
@@ -827,10 +832,12 @@ internal fun EventChildRow(
                 .padding(horizontal = 4.dp, vertical = 7.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically
         ) {
+            val childFlow = remember(row) { resolveRecordFlowDirection(row) }
+            val childFlowColor = semanticFlowColor(childFlow, LocalAtlasTokens.current, colors)
             if (visual.symbol != null) {
                 AtlasGlyph(
                     visual.symbol,
-                    colors.primary,
+                    childFlowColor,
                     size = 17.dp,
                     contentDescription = "${visual.contentDescription}：${recordTitle(row)}"
                 )
@@ -876,9 +883,9 @@ internal fun EventChildRow(
             }
             Text(
                 recordDisplayValue(row),
-                Modifier.widthIn(max = 108.dp),
+                Modifier.widthIn(max = 112.dp),
                 style = MaterialTheme.typography.labelLarge,
-                color = colors.primary,
+                color = childFlowColor,
                 textAlign = TextAlign.End
             )
         }
@@ -897,7 +904,14 @@ internal fun recordDisplayValue(row: JSONObject): String {
     val display = formatDisplayValueWithFields(
         numeric, rawUnit, row.s("start_at"), row.s("end_at"), fields, config
     )
-    if (display != "待补数值") return display
+    if (display != "待补数值") {
+        val dir = resolveRecordFlowDirection(row, config)
+        return when {
+            dir == RecordFlowDirection.INCOME && numeric != null && numeric.signum() > 0 && !display.startsWith("+") && !display.startsWith("-") -> "+$display"
+            dir == RecordFlowDirection.EXPENSE && numeric != null && numeric.signum() > 0 && !display.startsWith("-") && !display.startsWith("+") -> "-$display"
+            else -> display
+        }
+    }
     val hasFilledDetails = extractDisplayFields(fields, config).isNotEmpty() || fields.s("_recordTitle").isNotBlank()
     val isCurrency = config.s("role") in setOf("expense", "income", "balance", "accountChange") ||
         Units.currency(rawUnit) == "CNY"
