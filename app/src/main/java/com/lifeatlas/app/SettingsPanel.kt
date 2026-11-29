@@ -895,55 +895,34 @@ private fun DataSettings(
                     Text("立即自检")
                 }
             }
-            OutlinedCard(
-                Modifier.fillMaxWidth(),
-                border = BorderStroke(
-                    1.dp,
-                    when {
-                        integrity == null -> tokens.controlBorder
-                        integrity.failCount > 0 -> colors.error.copy(alpha = 0.55f)
-                        integrity.warnCount > 0 -> colors.tertiary.copy(alpha = 0.5f)
-                        else -> colors.primary.copy(alpha = 0.35f)
-                    }
-                )
-            ) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedCard(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (integrity == null) {
-                        Text("正在准备自检结果，也可点击右上角立即核对。", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                        Text("正在核对数据一致性…", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                     } else {
                         val headerColor = when {
                             integrity.failCount > 0 -> colors.error
                             integrity.warnCount > 0 -> colors.tertiary
-                            else -> if (tokens.dark) Color(0xFF5CE0A4) else Color(0xFF1B8A5A)
+                            else -> colors.primary
                         }
                         Text(integrity.headline, style = MaterialTheme.typography.titleSmall, color = headerColor)
-                        integrity.items.forEach { item ->
+                        integrity.items.forEachIndexed { idx, item ->
+                            if (idx > 0) HorizontalDivider(color = colors.outlineVariant.copy(alpha = 0.55f))
                             val itemColor = when (item.status) {
                                 IntegrityCheckStatus.PASS -> if (tokens.dark) Color(0xFF5CE0A4) else Color(0xFF1B8A5A)
                                 IntegrityCheckStatus.WARN -> colors.tertiary
                                 IntegrityCheckStatus.FAIL -> colors.error
                             }
-                            val tag = when (item.status) {
-                                IntegrityCheckStatus.PASS -> "一致"
-                                IntegrityCheckStatus.WARN -> "提醒"
-                                IntegrityCheckStatus.FAIL -> "异常"
-                            }
                             Row(
-                                Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.Top
+                                Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Surface(
-                                    shape = RoundedCornerShape(6.dp),
-                                    color = itemColor.copy(alpha = 0.14f)
-                                ) {
-                                    Text(
-                                        tag,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = itemColor,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                    )
-                                }
+                                Box(
+                                    Modifier
+                                        .size(7.dp)
+                                        .background(itemColor, androidx.compose.foundation.shape.CircleShape)
+                                )
                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                                     Text(item.title, style = MaterialTheme.typography.bodyMedium)
                                     Text(item.detail, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)

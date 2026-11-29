@@ -145,24 +145,44 @@ internal object AgentTools {
         .put(
             toolDef(
                 name = "manage_plans",
-                description = "管理用户的「计划模式」与「星辉」积分系统（完成计划加星辉，支持绑定指标自动打卡、绑定真闹铃提醒、请假/冻结保连胜、每月首次漏卡免扣盾、以及攒星辉兑换心愿）。支持查看计划与完成率(list/stats)、新建计划(create)、打卡完成(complete)、标记未完成(fail)、请假/冻结(freeze)、漏卡转请假返还(excuse)、删除计划(delete)、添加心愿(create_reward)与兑换心愿(redeem_reward)。",
+                description = "拥有完整的「计划模式与星辉积分」读写权限：支持查看(list/stats)、新建(create)、修改已有计划(update)、语义核验通过并打卡(complete)、记为未完成(fail)、补记历史漏卡(makeup)、请假/休假冻结(freeze)、漏卡转请假返还(excuse)、删除计划(delete)、添加/兑换/删除星辉心愿(create_reward/redeem_reward/delete_reward)。当用户发来记录或截图满足某项活跃计划的标题与验收标准(criteria)时，直接调用 complete 并填写 evidence 自动通过打卡。",
                 properties = obj(
-                    "mode" to prop("string", "操作类型：list / stats / create / complete / fail / freeze / excuse / delete / create_reward / redeem_reward"),
-                    "planId" to prop("string", "可选，计划 ID（complete/fail/freeze/excuse/delete 时可传 planId 或按 title 模糊匹配）"),
-                    "title" to prop("string", "计划名称或心愿名称"),
-                    "kind" to prop("string", "create 时可选：once(单次，默认) / daily(每日) / weekly(每周)"),
-                    "targetDate" to prop("string", "create 时可选：YYYY-MM-DD（默认今天）；excuse 时可传要转请假的周期日期 YYYY-MM-DD"),
+                    "mode" to prop("string", "操作类型：list / stats / create / update / complete / fail / makeup / freeze / excuse / delete / create_reward / redeem_reward / delete_reward"),
+                    "planId" to prop("string", "可选，计划 ID（update/complete/fail/makeup/freeze/excuse/delete 时优先传 planId，也可按 title 匹配）"),
+                    "title" to prop("string", "计划名称或心愿名称（update 时可改名，或配合 newTitle）"),
+                    "newTitle" to prop("string", "update 时可选：修改后的新计划名称"),
+                    "kind" to prop("string", "create/update 时可选：once(单次) / daily(每日) / weekly(每周)"),
+                    "targetDate" to prop("string", "YYYY-MM-DD（create/update 的截止/起始日，或 complete/makeup/excuse 指定的历史日期）"),
                     "weeklyTarget" to prop("integer", "weekly 计划每周目标次数（1-7，默认 3）"),
                     "rewardPoints" to prop("integer", "完成奖励星辉（默认 20）"),
                     "penaltyPoints" to prop("integer", "未完成扣除星辉（默认 15）"),
-                    "note" to prop("string", "可选备注或验收标准"),
-                    "linkedMetricId" to prop("string", "create 时可选：绑定指标 ID 或指标名称，记录满足条件时自动打卡"),
-                    "autoMatchOp" to prop("string", "create 时可选：自动打卡比较条件 any / >= / > / <= / <"),
-                    "autoMatchThreshold" to prop("string", "create 时可选：自动打卡阈值数值字符串，如 30"),
-                    "reminderTime" to prop("string", "create 时可选：HH:mm，直接挂载系统真闹铃提醒"),
+                    "enabled" to prop("boolean", "update 时可选：开启或暂停该计划"),
+                    "criteria" to prop("string", "自然语言验收标准或备注（例如：需截图、睡满7小时、运动满30分钟）"),
+                    "note" to prop("string", "同 criteria，可选备注或验收标准"),
+                    "evidence" to prop("string", "complete/fail 时可选：简短核验依据（如：核验截图睡眠7小时20分达标）"),
+                    "reminderTime" to prop("string", "create/update 时可选：HH:mm 开启提醒，传空串表示关闭提醒"),
                     "untilDate" to prop("string", "freeze 时可选：请假/冻结截止日期 YYYY-MM-DD（传空串表示取消请假；未传 planId/title 时作用于全局休假）"),
                     "costPoints" to prop("integer", "create_reward 时必填：兑换所需星辉"),
-                    "rewardId" to prop("string", "redeem_reward 时可选，心愿 ID 或按 title 匹配")
+                    "rewardId" to prop("string", "redeem_reward / delete_reward 时可选，心愿 ID 或按 title 匹配")
+                ),
+                required = listOf("mode")
+            )
+        )
+        .put(
+            toolDef(
+                name = "manage_recurring",
+                description = "拥有完整的「周期账单与月度支出预算」读写权限：查看(list)、设置或清除月度支出预算(set_budget/clear_budget)、新增或修改每月固定周期账单(save_rule)、删除周期账单(delete_rule)。",
+                properties = obj(
+                    "mode" to prop("string", "操作类型：list / set_budget / clear_budget / save_rule / delete_rule"),
+                    "budgetCny" to prop("string", "set_budget 时必填：月度总支出预算金额（人民币正数，如 3000）"),
+                    "ruleId" to prop("string", "save_rule 修改或 delete_rule 删除时的规则 ID"),
+                    "title" to prop("string", "周期账单名称（如 房租 / 宽带 / 会员）"),
+                    "metricId" to prop("string", "关联支出指标 ID 或名称"),
+                    "amount" to prop("string", "每期金额（正数字符串，如 1800）"),
+                    "dayOfMonth" to prop("integer", "每月扣款日（1-31）"),
+                    "account" to prop("string", "可选，关联扣款账户名称（如 微信存款 / 银行卡）"),
+                    "autoPost" to prop("boolean", "是否到期自动入账（默认 true）"),
+                    "enabled" to prop("boolean", "是否启用（默认 true）")
                 ),
                 required = listOf("mode")
             )
@@ -357,6 +377,7 @@ internal object AgentTools {
                 val weeklyTarget = rawArgs.optInt("weeklyTarget", 3).coerceIn(1, 7)
                 val rewardPoints = rawArgs.optInt("rewardPoints", 20).coerceIn(1, 5000)
                 val penaltyPoints = rawArgs.optInt("penaltyPoints", 15).coerceIn(0, 5000)
+                val criteriaText = rawArgs.s("criteria").trim().ifBlank { rawArgs.s("note").trim() }
                 val linkedMetricId = resolveLinkedMetricId(rawArgs.s("linkedMetricId"))
                 val rawOp = PlanAutoMatchOp.fromId(rawArgs.s("autoMatchOp"))
                 val effectiveOp = if (linkedMetricId.isNotBlank() && rawOp == PlanAutoMatchOp.NONE) {
@@ -365,7 +386,7 @@ internal object AgentTools {
                 val draftPlan = AtlasPlan(
                     id = uid(),
                     title = title,
-                    note = rawArgs.s("note").trim(),
+                    note = criteriaText,
                     kind = kind,
                     targetDate = targetDate,
                     weeklyTarget = weeklyTarget,
@@ -377,7 +398,9 @@ internal object AgentTools {
                 )
                 val reminderTime = rawArgs.s("reminderTime").trim()
                 val reminderId = if (reminderTime.isNotBlank()) {
-                    store.syncPlanReminderDirect(draftPlan, true, reminderTime)
+                    store.syncPlanReminderDirect(draftPlan, true, reminderTime).also {
+                        runCatching { ReminderAlarms(store).sync() }
+                    }
                 } else ""
                 val plan = draftPlan.copy(reminderId = reminderId)
                 store.upsertPlanDirect(plan)
@@ -390,9 +413,52 @@ internal object AgentTools {
                     "message" to "已创建${kind.label}「$title」（完成 +$rewardPoints / 未完成 -$penaltyPoints 星辉）"
                 )
             }
+            "update", "edit" -> {
+                val target = findPlan() ?: error("未找到要修改的计划")
+                val nextTitle = rawArgs.s("newTitle").trim().ifBlank {
+                    if (rawArgs.s("planId").isNotBlank() && rawArgs.s("title").isNotBlank()) rawArgs.s("title").trim() else target.title
+                }
+                val nextKind = if (rawArgs.has("kind") && rawArgs.s("kind").isNotBlank()) PlanKind.fromId(rawArgs.s("kind")) else target.kind
+                val nextTargetDate = if (rawArgs.has("targetDate") && rawArgs.s("targetDate").isNotBlank()) {
+                    rawArgs.s("targetDate").trim().also { java.time.LocalDate.parse(it) }
+                } else target.targetDate
+                val nextWeekly = if (rawArgs.has("weeklyTarget")) rawArgs.optInt("weeklyTarget", target.weeklyTarget).coerceIn(1, 7) else target.weeklyTarget
+                val nextReward = if (rawArgs.has("rewardPoints")) rawArgs.optInt("rewardPoints", target.rewardPoints).coerceIn(1, 5000) else target.rewardPoints
+                val nextPenalty = if (rawArgs.has("penaltyPoints")) rawArgs.optInt("penaltyPoints", target.penaltyPoints).coerceIn(0, 5000) else target.penaltyPoints
+                val nextEnabled = if (rawArgs.has("enabled")) rawArgs.optBoolean("enabled", target.enabled) else target.enabled
+                val nextNote = when {
+                    rawArgs.has("criteria") -> rawArgs.s("criteria").trim()
+                    rawArgs.has("note") -> rawArgs.s("note").trim()
+                    else -> target.note
+                }
+                var updatedPlan = target.copy(
+                    title = nextTitle,
+                    kind = nextKind,
+                    targetDate = nextTargetDate,
+                    weeklyTarget = nextWeekly,
+                    rewardPoints = nextReward,
+                    penaltyPoints = nextPenalty,
+                    enabled = nextEnabled,
+                    note = nextNote
+                )
+                if (rawArgs.has("reminderTime")) {
+                    val rt = rawArgs.s("reminderTime").trim()
+                    val rid = store.syncPlanReminderDirect(updatedPlan, rt.isNotBlank(), rt)
+                    updatedPlan = updatedPlan.copy(reminderId = rid)
+                    runCatching { ReminderAlarms(store).sync() }
+                }
+                store.upsertPlanDirect(updatedPlan)
+                obj(
+                    "updated" to true,
+                    "plan" to updatedPlan.toJson(),
+                    "message" to "已更新计划「${updatedPlan.title}」"
+                )
+            }
             "complete", "done", "checkin", "check_in" -> {
                 val target = findPlan() ?: error("未找到匹配的计划，请先用 list 确认计划名称或 ID")
-                val res = store.toggleOrAdvancePlanDirect(target.id, today)
+                val targetDay = rawArgs.s("targetDate").trim().takeIf(String::isNotBlank)?.let { java.time.LocalDate.parse(it) } ?: today
+                val evidence = rawArgs.s("evidence").trim()
+                val res = store.toggleOrAdvancePlanDirect(target.id, targetDay, evidenceNote = evidence)
                 obj(
                     "completed" to true,
                     "planId" to target.id,
@@ -403,9 +469,24 @@ internal object AgentTools {
                     "message" to res.message
                 )
             }
+            "makeup" -> {
+                val target = findPlan() ?: error("未找到匹配的计划")
+                val pk = rawArgs.s("targetDate").trim().ifBlank { target.failedPeriods.lastOrNull().orEmpty() }
+                require(pk.isNotBlank()) { "该计划没有待补记的逾期记录" }
+                val res = store.makeupFailedPlanDirect(target.id, pk)
+                obj(
+                    "madeUp" to true,
+                    "planId" to target.id,
+                    "periodKey" to pk,
+                    "delta" to res.delta,
+                    "starlightPoints" to res.workspace.points,
+                    "message" to res.message
+                )
+            }
             "fail", "miss", "give_up" -> {
                 val target = findPlan() ?: error("未找到匹配的计划")
-                val res = store.markPlanFailedDirect(target.id, today)
+                val targetDay = rawArgs.s("targetDate").trim().takeIf(String::isNotBlank)?.let { java.time.LocalDate.parse(it) } ?: today
+                val res = store.markPlanFailedDirect(target.id, targetDay, evidenceNote = rawArgs.s("evidence").trim())
                 obj(
                     "failed" to true,
                     "planId" to target.id,
@@ -478,6 +559,15 @@ internal object AgentTools {
                 val res = store.redeemStarlightRewardDirect(target.id)
                 obj("redeemed" to true, "title" to target.title, "delta" to res.delta, "starlightPoints" to res.workspace.points, "message" to res.message)
             }
+            "delete_reward" -> {
+                val rid = rawArgs.s("rewardId").trim()
+                val query = rawArgs.s("title").trim()
+                val target = ws.rewards.firstOrNull { rid.isNotBlank() && it.id == rid }
+                    ?: ws.rewards.firstOrNull { query.isNotBlank() && it.title.contains(query, ignoreCase = true) }
+                    ?: error("未找到要删除的星辉心愿")
+                store.deleteStarlightRewardDirect(target.id)
+                obj("deletedReward" to true, "rewardId" to target.id, "title" to target.title)
+            }
             "stats" -> {
                 val stats30 = store.queryPlanCompletionStats(today.minusDays(29), today)
                 val stats7 = store.queryPlanCompletionStats(today.minusDays(6), today)
@@ -520,6 +610,89 @@ internal object AgentTools {
                     "recentLedger" to JSONArray(ws.ledger.take(15).map { it.toJson() })
                 )
             }
+        }
+    }
+
+    /**
+     * 执行「周期账单与月度支出预算」完整读写操作，让 AI 与界面共享同等操作权限。
+     */
+    internal fun executeRecurringTool(actions: Actions, rawArgs: JSONObject): JSONObject {
+        val store = actions.store
+        val mode = rawArgs.s("mode", "list").trim().lowercase()
+        val rules = store.recurringRules()
+
+        fun resolveExpenseMetricId(ref: String): String {
+            val clean = ref.trim()
+            val metrics = store.metrics()
+            if (clean.isNotBlank()) {
+                metrics.firstOrNull { it.s("id") == clean }?.let { return it.s("id") }
+                metrics.firstOrNull { it.s("title").equals(clean, ignoreCase = true) }?.let { return it.s("id") }
+                metrics.firstOrNull { it.s("title").contains(clean, ignoreCase = true) }?.let { return it.s("id") }
+            }
+            return metrics.firstOrNull {
+                runCatching { JSONObject(it.s("config", "{}")).s("role") == "expense" }.getOrDefault(false)
+            }?.s("id").orEmpty()
+        }
+
+        return when (mode) {
+            "set_budget" -> {
+                val amount = rawArgs.s("budgetCny").trim().toBigDecimalOrNull()
+                require(amount != null && amount.signum() > 0) { "请提供大于 0 的月度支出预算金额（budgetCny）" }
+                store.saveMonthlyBudgetDirect(amount)
+                obj(
+                    "savedBudget" to true,
+                    "monthlyBudgetCny" to amount.stripTrailingZeros().toPlainString(),
+                    "message" to "已设置月度支出预算为 ${amount.stripTrailingZeros().toPlainString()} 元"
+                )
+            }
+            "clear_budget" -> {
+                store.saveMonthlyBudgetDirect(null)
+                obj("clearedBudget" to true, "message" to "已清除月度支出预算")
+            }
+            "save_rule", "create", "update" -> {
+                val rid = rawArgs.s("ruleId").trim()
+                val existing = rules.firstOrNull { rid.isNotBlank() && it.id == rid }
+                    ?: rawArgs.s("title").trim().takeIf(String::isNotBlank)?.let { q ->
+                        rules.firstOrNull { it.title.equals(q, ignoreCase = true) }
+                    }
+                val title = rawArgs.s("title").trim().ifBlank { existing?.title.orEmpty() }
+                val amountStr = rawArgs.s("amount").trim().ifBlank { existing?.amount.orEmpty() }
+                require(title.isNotBlank()) { "请提供周期账单名称（title）" }
+                require(amountStr.toBigDecimalOrNull()?.let { it.signum() > 0 } == true) { "请提供大于 0 的金额（amount）" }
+                val metricId = resolveExpenseMetricId(rawArgs.s("metricId").ifBlank { existing?.metricId.orEmpty() })
+                require(metricId.isNotBlank()) { "请指定或先创建一个支出指标（metricId）" }
+                val day = rawArgs.optInt("dayOfMonth", existing?.dayOfMonth ?: 1).coerceIn(1, 31)
+                val account = if (rawArgs.has("account")) rawArgs.s("account").trim() else existing?.account.orEmpty()
+                val autoPost = if (rawArgs.has("autoPost")) rawArgs.optBoolean("autoPost", true) else (existing?.autoPost ?: true)
+                val enabled = if (rawArgs.has("enabled")) rawArgs.optBoolean("enabled", true) else (existing?.enabled ?: true)
+                val saved = RecurringRule(
+                    id = existing?.id ?: uid(),
+                    title = title,
+                    metricId = metricId,
+                    amount = amountStr,
+                    dayOfMonth = day,
+                    account = account,
+                    autoPost = autoPost,
+                    enabled = enabled,
+                    lastPostedMonth = existing?.lastPostedMonth.orEmpty()
+                )
+                val next = rules.filterNot { it.id == saved.id } + saved
+                store.saveRecurringRulesDirect(next)
+                obj("savedRule" to true, "rule" to saved.toJson(), "message" to "已保存周期账单「$title」（每月 $day 日 · $amountStr 元）")
+            }
+            "delete_rule", "delete" -> {
+                val rid = rawArgs.s("ruleId").trim()
+                val query = rawArgs.s("title").trim()
+                val target = rules.firstOrNull { rid.isNotBlank() && it.id == rid }
+                    ?: rules.firstOrNull { query.isNotBlank() && it.title.contains(query, ignoreCase = true) }
+                    ?: error("未找到要删除的周期账单")
+                store.saveRecurringRulesDirect(rules.filterNot { it.id == target.id })
+                obj("deletedRule" to true, "ruleId" to target.id, "title" to target.title)
+            }
+            else -> obj(
+                "monthlyBudgetCny" to store.monthlyBudgetCny()?.stripTrailingZeros()?.toPlainString(),
+                "rules" to JSONArray(rules.map { it.toJson() })
+            )
         }
     }
 

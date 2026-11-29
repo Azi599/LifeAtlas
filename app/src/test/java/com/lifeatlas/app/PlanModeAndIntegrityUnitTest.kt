@@ -288,4 +288,43 @@ class PlanModeAndIntegrityUnitTest {
             assertTrue("每个用例都应包含预期数据库断言: $id", c.getJSONArray("expectedDbAssertions").length() > 0)
         }
     }
+
+    @Test
+    fun planningContextForwardsPlanModeCriteriaAndRecurringBudgetToAi() {
+        val rawCtx = obj(
+            "objects" to JSONArray(),
+            "planMode" to obj(
+                "starlightPoints" to 120,
+                "rank" to "晨星初现",
+                "plans" to JSONArray().put(
+                    obj(
+                        "id" to "p_sleep",
+                        "title" to "每天睡眠7小时",
+                        "criteria" to "需截图",
+                        "kind" to "daily",
+                        "doneToday" to false
+                    )
+                )
+            ),
+            "recurringAndBudget" to obj(
+                "monthlyBudgetCny" to "3000",
+                "rules" to JSONArray().put(obj("id" to "r1", "title" to "房租", "amount" to "1800", "dayOfMonth" to 5))
+            )
+        )
+        val modelCtx = PlanningContext(rawCtx).forModel()
+        val pm = modelCtx.optJSONObject("planMode")
+        assertNotNull("PlanningContext 必须把 planMode 透传给 AI", pm)
+        assertEquals(120, pm!!.optInt("starlightPoints"))
+        assertEquals("需截图", pm.getJSONArray("plans").getJSONObject(0).s("criteria"))
+
+        val rb = modelCtx.optJSONObject("recurringAndBudget")
+        assertNotNull("PlanningContext 必须把 recurringAndBudget 透传给 AI", rb)
+        assertEquals("3000", rb!!.s("monthlyBudgetCny"))
+
+        // 验证 AI 工具箱同时暴露全权限 manage_plans 与 manage_recurring
+        val defs = AgentTools.definitions()
+        val toolNames = (0 until defs.length()).map { defs.getJSONObject(it).getJSONObject("function").s("name") }.toSet()
+        assertTrue("manage_plans" in toolNames)
+        assertTrue("manage_recurring" in toolNames)
+    }
 }

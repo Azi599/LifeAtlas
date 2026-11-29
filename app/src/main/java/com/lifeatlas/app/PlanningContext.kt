@@ -116,6 +116,8 @@ internal class PlanningContext(private val original: JSONObject) {
             "objectsTruncated" to original.optBoolean("objectsTruncated"),
             "workspaceFiles" to JSONArray(workspaceFiles),
             "financialOverview" to financialOverview,
+            "planMode" to original.optJSONObject("planMode"),
+            "recurringAndBudget" to original.optJSONObject("recurringAndBudget"),
             "accounts" to JSONArray(accounts),
             "assetGroups" to JSONArray(assetGroups),
             "userMemories" to JSONArray(userMemories),

@@ -2,7 +2,7 @@
 
 更新于 2026-11-29。源码位于 `C:\Users\lala\Documents\Codex\2026-11-13\https-chatgpt-com-share-6af655f8-a764\work\LifeAtlas`（分支 `build/verify-android`），构建缓存、测试产物与安装包位于 D 盘。架构设计、数据底层、Agent 引擎、视觉与交互全部围绕「原生自由 Agent + 简洁优雅体验」统一迭代。
 
-> **发版硬性规范**：每次发版必须以 `:app:assembleStandaloneRelease`（R8 代码压缩 + 资源缩减 + `isDebuggable = false` + ART Baseline Profile）产出规范命名的 APK（`D:\ai-projects\LifeAtlas\outputs\LifeAtlas-v<ver>-c<code>.apk`），同步递增 `gradle.properties` 中的 `atlasVersionCode`（+1）与 `atlasVersionName`（及 `app/build.gradle.kts` 默认值），经 `aapt2 dump badging`（核验包名 `com.lifeatlas.app.newhost.test` 且无 `application-debuggable`）与 `apksigner verify`（锁定签名指纹不变）验收通过，完成 Git commit + 同名 tag 后，再通过 `Publish-GitHubRelease.ps1` 推送含详尽 Markdown 日志的 GitHub Release。当前正式版本：**`versionCode = 38` / `versionName = 0.4.6`**（`4.58 MB` 真 Release 包）。
+> **发版硬性规范**：每次发版必须以 `:app:assembleStandaloneRelease`（R8 代码压缩 + 资源缩减 + `isDebuggable = false` + ART Baseline Profile）产出规范命名的 APK（`D:\ai-projects\LifeAtlas\outputs\LifeAtlas-v<ver>-c<code>.apk`），同步递增 `gradle.properties` 中的 `atlasVersionCode`（+1）与 `atlasVersionName`（及 `app/build.gradle.kts` 默认值），经 `aapt2 dump badging`（核验包名 `com.lifeatlas.app.newhost.test` 且无 `application-debuggable`）与 `apksigner verify`（锁定签名指纹不变）验收通过，完成 Git commit + 同名 tag 后，再通过 `Publish-GitHubRelease.ps1` 推送含详尽 Markdown 日志的 GitHub Release。当前正式版本：**`versionCode = 39` / `versionName = 0.4.7`**（`4.58 MB` 真 Release 包）。
 
 ## 防复发工程铁律（2026-11-27 沉淀，2026-11-29 扩充，后续每次改动必检）
 
@@ -15,6 +15,16 @@
 7. **真 Release 交付 + Git 版本化 + 运行时数据自检**：禁止以可调试 `debug` 包作为正式交付，统一走 `release`（保留 `.test` 后缀与锁定证书、关闭 `isDebuggable`、开启 R8 与 `proguard-rules.pro` 保护枚举/Serializable/ViewModel）；每次发版先完成 Git 提交与打标；应用启动自动运行 `DataIntegrityChecker` 四项一致性核对。
 
 ## 最新实现概览（2026-11-29）
+
+### 00000000. 极简原生 UI 回归 + AI 全应用真权限与语义自动验货 + 清理顶栏孤立按钮（`0.4.7 / v39` 已发布 GitHub Release）
+- **AI 全应用可读 + 全权限操作 + 语义自动验货（`AtlasModel.kt` / `PlanningContext.kt` / `PlanModeStore.kt` / `AgentTools.kt` / `Planner.kt`）**：
+  - 修复 `PlanningContext.forModel()` 遗漏透传 `planMode` 与 `recurringAndBudget` 的问题，完整注入活跃计划、自然语言验收条件（`criteria`，如「需截图」）、星辉与心愿、周期账单与月度支出预算；
+  - `Planner.kt` 明确语义自动验货指令：用户发送日常文字或图片截图时，AI 自动对照未完成计划的标题与验收条件判断通过与否，达标即调用 `manage_plans(mode="complete", evidence=...)` 自动打卡加星辉并落库核验依据，不达标则清晰提示所缺条件；
+  - `manage_plans` 补齐 `update` / `makeup` / `delete_reward` 与自动闹铃同步，新增 `manage_recurring` 工具赋予 AI 完整的周期账单与月度预算读写权限。
+- **计划模式界面极简瘦身，回归原生「晨曦星图」视觉（`PlanModeUi.kt` / `SettingsPanel.kt`）**：
+  - 彻底移除笨重的「自动打卡联动（指标/运算符/分钟换算）」套娃灰框，修复顶部输入框标签被裁切的问题；编辑弹窗精简为 5 项一屏舒展呈现（名称、频率、验收条件、星辉一行轻选 + 按需展开自定义、无框单行到点提醒），同时轻量化星辉英雄卡与数据管理自检卡。
+- **消除顶栏神秘四芒星按钮误触强跳（`MainActivity.kt`）**：
+  - 移除计划页、时间轴与分析页顶栏无文字的四芒星（`AtlasSymbol.Ai`）孤立按钮；分析页「让 AI 解读当前视图」以清晰中文移入右上角 `⋯` 分析工具菜单第一项。
 
 ### 0000000. 根基加固（真 Release R8 构建 + Git 版本化 + 数据自检）+ 计划模式 2.0 拆表重构 + 视觉精修（`0.4.6 / v38` 已发布 GitHub Release）
 - **真正优化的 Release 构建与安全加固（`app/build.gradle.kts` / `app/proguard-rules.pro` / `Publish-GitHubRelease.ps1`）**：

@@ -885,15 +885,6 @@ class MainActivity:ComponentActivity() {
                         }
                         "plans" -> {
                             AtlasIconButton(
-                                symbol = AtlasSymbol.Ai,
-                                label = "让 AI 帮我复盘或制定计划",
-                                onClick = {
-                                    askAiAboutCurrentView("请查看我当前的星辉积分、所有进行中的计划和近期完成情况，帮我简明复盘今天待办与近期执行节奏，并给出 1-2 条实用改进建议。")
-                                },
-                                enabled = !state.busy,
-                                modifier = Modifier.testTag("plans-ai-interpret")
-                            )
-                            AtlasIconButton(
                                 symbol = AtlasSymbol.Plus,
                                 label = "新建计划",
                                 onClick = {
@@ -904,51 +895,24 @@ class MainActivity:ComponentActivity() {
                             )
                         }
                         "history" -> {
-                            AtlasIconButton(
-                                symbol = AtlasSymbol.Ai,
-                                label = "让 AI 解读当前时间轴",
-                                onClick = {
-                                    val metricTitle = state.historyMetric.takeIf(String::isNotBlank)
-                                        ?.let { mid -> objects.firstOrNull { it.s("id") == mid }?.s("title") }
-                                    val rangeDesc = when {
-                                        state.historyFrom.isNotBlank() && state.historyTo.isNotBlank() ->
-                                            "${state.historyFrom} 至 ${state.historyTo}"
-                                        state.historyFrom.isNotBlank() -> "${state.historyFrom} 起"
-                                        state.historyTo.isNotBlank() -> "截至 ${state.historyTo}"
-                                        else -> "近期"
-                                    }
-                                    val targetDesc = listOfNotNull(
-                                        metricTitle?.takeIf(String::isNotBlank)?.let { "「$it」" },
-                                        state.historyQuery.takeIf(String::isNotBlank)?.let { "含关键词「$it」的记录" }
-                                    ).joinToString("中").ifBlank { "全部记录" }
-                                    askAiAboutCurrentView("请结合我的个人数据与长期记忆，帮我深度解读${rangeDesc}时间轴中${targetDesc}的规律、亮点与值得注意的异常，并给出简洁实用的建议。")
-                                },
-                                enabled = !state.busy,
-                                modifier = Modifier.testTag("history-ai-interpret")
-                            )
                             AtlasIconButton(AtlasSymbol.Undo, "撤销最近操作", { vm.undo() }, enabled = !state.localBusy && state.canUndo)
                             AtlasIconButton(AtlasSymbol.Redo, "恢复最近撤销", { vm.undo(true) }, enabled = !state.localBusy && state.canRedo)
                             AtlasIconButton(AtlasSymbol.Plus, "新增记录", { startRecord() }, enabled = !state.localBusy)
                         }
                         "reminders" -> AtlasIconButton(AtlasSymbol.Plus, "新建提醒", { reminderDialog = "" }, enabled = !state.localBusy)
                         "analytics" -> {
-                            AtlasIconButton(
-                                symbol = AtlasSymbol.Ai,
-                                label = "让 AI 解读当前分析视图",
-                                onClick = {
-                                    askAiAboutCurrentView(buildAnalyticsAiPrompt(analyticsContext))
-                                },
-                                enabled = !state.busy,
-                                modifier = Modifier.testTag("analytics-ai-interpret")
-                            )
                             PageActions(
                                 quickActions, { quickActions = it }, state.localBusy, label = "分析工具",
                                 actions = listOf(
+                                    "让 AI 解读当前视图" to {
+                                        if (!state.busy) askAiAboutCurrentView(buildAnalyticsAiPrompt(analyticsContext))
+                                    },
                                     "新建指标" to { formError = ""; metricCreation = MetricCreation.ONLY },
                                     "相关性分析" to { analyticsListState.requestScrollToItem(0); correlationDialog = true },
                                     "余额" to { analyticsListState.requestScrollToItem(0); financeDialog = "balance" },
                                     "转账" to { analyticsListState.requestScrollToItem(0); financeDialog = "transfer" }
-                                )
+                                ),
+                                dividerAt = 1
                             )
                         }
                         "spaces" -> {

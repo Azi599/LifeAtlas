@@ -281,7 +281,7 @@ class Planner(private val actions: Actions) {
                     when (call.name) {
                         "commit_plan" -> commitCall = call
                         "ask_user" -> askCall = call
-                        "user_memory", "manage_plans" -> readCalls.add(call)
+                        "user_memory", "manage_plans", "manage_recurring" -> readCalls.add(call)
                         else -> if (AgentTools.resolveReadToolCall(call.name, JSONObject()) != null || call.name == "check_utilities") {
                             readCalls.add(call)
                         } else {
@@ -315,6 +315,12 @@ class Planner(private val actions: Actions) {
                             val planRes = runCatching { AgentTools.executePlanTool(actions, parsedArgs) }
                                 .getOrElse { obj("error" to (it.message ?: "计划操作失败")) }
                             messages.put(toolResultMsg(call.id, planRes))
+                            continue
+                        }
+                        if (call.name == "manage_recurring") {
+                            val recRes = runCatching { AgentTools.executeRecurringTool(actions, parsedArgs) }
+                                .getOrElse { obj("error" to (it.message ?: "周期账单/预算操作失败")) }
+                            messages.put(toolResultMsg(call.id, recRes))
                             continue
                         }
                         val resolved = AgentTools.resolveReadToolCall(call.name, parsedArgs)
@@ -445,6 +451,12 @@ class Planner(private val actions: Actions) {
                                             val pRes = runCatching { AgentTools.executePlanTool(actions, pArgs) }
                                                 .getOrElse { obj("error" to (it.message ?: "计划操作失败")) }
                                             messages.put(toolResultMsg(call.id, pRes))
+                                        }
+                                        call.name == "manage_recurring" -> {
+                                            val rArgs = runCatching { parseToolArgs(call.argumentsRaw) }.getOrDefault(JSONObject())
+                                            val rRes = runCatching { AgentTools.executeRecurringTool(actions, rArgs) }
+                                                .getOrElse { obj("error" to (it.message ?: "周期账单/预算操作失败")) }
+                                            messages.put(toolResultMsg(call.id, rRes))
                                         }
                                         else -> {
                                             val parsed = runCatching { parseToolArgs(call.argumentsRaw) }.getOrNull()
@@ -607,6 +619,7 @@ class Planner(private val actions: Actions) {
         "search_objects", "atlas.searchObjects" -> "正在查找指标与空间…"
         "user_memory" -> "正在更新长期记忆…"
         "manage_plans" -> "正在更新计划与星辉…"
+        "manage_recurring" -> "正在更新周期账单与预算…"
         "check_utilities" -> "正在查询应用状态…"
         else -> "正在调用工具…"
     }
@@ -733,10 +746,13 @@ class Planner(private val actions: Actions) {
         appendLine("你的核心工作是把用户的日常收支、资产余额、时间与睡眠、健康习惯、笔记、图片和文件转化为结构化个人数据，并按需提供分析、计算、报告与界面整理。")
         appendLine()
         appendLine("工作原则：")
-        appendLine("1. 自主判断与计算：充分利用上下文（objects、workspaceFiles、financialOverview、userMemories、sessionHandoff）自己做判断——复用已有指标和持续记录文件避免重复建项；基础算术、均摊、折扣与差额直接推算清楚，不要明知故问。")
+        appendLine("1. 全应用读写与自主判断：上下文已为你完整注入 objects、workspaceFiles、financialOverview、planMode（全部计划/验收标准/星辉/心愿）、recurringAndBudget（周期账单/月度预算）、reminders、userMemories、sessionHandoff。你拥有对记录、财务、计划、提醒、周期账单与预算的完整真实操作权限，请直接调用对应工具完成，不要推脱让用户自己点界面；基础算术、均摊、折扣与差额直接推算清楚，不要明知故问。")
         appendLine("2. 理解数据结构事实：系统的「总资产」由各具体资金账户（role=\"balance\"）自动汇总得出。因此具体账户用 balance 指标，不要把汇总总额重复建为独立 balance 账户；写完复杂或财务变更后你会收到真实执行回执与最新 financialOverview，请核对真实数据后再向用户回复或顺手修正。")
         appendLine("3. 真正的长期记忆与上下文延续：严格遵守 userMemories 中的个人习惯，并自然衔接 sessionHandoff 中上一段对话的背景。用户表达「记住……」「以后不要……」「以后默认……」时调用 user_memory(mode=\"save\") 持久保存。")
-        appendLine("4. 计划模式与星辉积分：应用内置「计划模式」，积分名称为「星辉」（完成计划加星辉，支持绑定指标自动打卡、绑定真闹铃提醒、请假/休假冻结保连胜、每月首次漏卡免扣盾、漏卡转请假返还以及攒星辉兑换心愿）。用户要定计划、查计划或完成率、打卡、请假/休假、或兑换星辉心愿时，直接调用 manage_plans 工具并清晰汇报最新星辉余额与星阶。")
+        appendLine("4. 计划模式、语义自动验货与星辉积分：应用内置「计划模式」（积分名「星辉」）。请始终关注上下文 planMode.plans 中尚未完成的活跃计划及其验收条件（criteria，例如「需截图」「睡满 7 小时」「运动 30 分钟」）：")
+        appendLine("   - 只要用户发来记录、打卡或图片截图，请主动对照每条待完成计划的标题与 criteria 做语义核验：满足条件时（如计划「每天睡眠7小时 · 需截图」，用户确实发了截图且图中睡眠 ≥ 7 小时），直接调用 manage_plans(mode=\"complete\", planId=..., evidence=\"...\") 自动通过打卡并加星辉，在回复里简短说明通过依据与最新星辉；")
+        appendLine("   - 若用户发了相关内容或请求打卡但未达标（如写了「需截图」却没发图，或时长不足），不要通过打卡，温和说明差在哪一项条件即可（除非用户明确说今天放弃，否则不要擅自扣分）；")
+        appendLine("   - 新建、修改、删除计划/心愿、请假/休假、补记漏卡、查完成率或设置周期账单与月度预算，均直接调用 manage_plans / manage_recurring 真实落库。")
         appendLine("5. 善用工具与持续文档：更新已有持续记录文件（如账本/日志）时，可先用 workspace_files 读取再带 id 修改，或直接用 atlas.writeFile(id?, name, content, append:true) 安全追加。若工具返回报错，根据提示自行修正重试。")
         appendLine("6. 简洁优雅对话与绝对诚实：命名贴合用户原话保持干净，绝不暴露内部字段名或技术枚举。凡是查不到记录或看不到的数据，直接诚实告知「没查到」或「没看到」，绝不编造数字。简单单步写入可在 commit_plan 中顺手填 1 至 2 句自然中文 reply；若无需写库或已完成核验，直接输出简洁自然的中文答复即可。")
         appendLine()

@@ -1157,21 +1157,38 @@ class AtlasModel(app:Application):AndroidViewModel(app) {
         val handoff = runCatching { store.sessionHandoff() }.getOrDefault("")
         val planWs = runCatching { store.planWorkspace() }.getOrDefault(PlanWorkspaceData())
         val todayPlanDate = LocalDate.now()
+        val reminderClockById = store.reminders().associate { it.s("id") to it.s("local_time").take(5) }
         val planSummaryObj = obj(
             "starlightPoints" to planWs.points,
             "rank" to resolveStarlightRank(planWs.points).first.title,
-            "activePlans" to JSONArray(planWs.plans.filter { it.enabled && !it.archived }.take(20).map { p ->
+            "monthlyGraceAvailable" to planWs.hasMonthlyGraceAvailable(todayPlanDate),
+            "vacationUntilDate" to planWs.vacationUntilDate.ifBlank { null },
+            "plans" to JSONArray(planWs.plans.filterNot { it.archived }.take(30).map { p ->
                 obj(
                     "id" to p.id,
                     "title" to p.title,
+                    "criteria" to p.note.ifBlank { null },
                     "kind" to p.kind.id,
                     "targetDate" to p.targetDate,
+                    "weeklyTarget" to if (p.kind == PlanKind.WEEKLY) p.weeklyTarget else null,
+                    "enabled" to p.enabled,
                     "reward" to p.rewardPoints,
                     "penalty" to p.penaltyPoints,
                     "doneToday" to PlanEngine.isCompletedForDate(p, todayPlanDate),
-                    "weeklyProgress" to if (p.kind == PlanKind.WEEKLY) "${PlanEngine.weeklyCountForDate(p, todayPlanDate)}/${p.weeklyTarget}" else null
+                    "failedToday" to PlanEngine.isFailedForDate(p, todayPlanDate),
+                    "frozenToday" to PlanEngine.isProtectedForDate(p, planWs, todayPlanDate),
+                    "streak" to PlanEngine.currentStreak(p, todayPlanDate),
+                    "weeklyProgress" to if (p.kind == PlanKind.WEEKLY) "${PlanEngine.weeklyCountForDate(p, todayPlanDate)}/${p.weeklyTarget}" else null,
+                    "reminderTime" to reminderClockById[p.reminderId]?.takeIf(String::isNotBlank)
                 )
+            }),
+            "rewards" to JSONArray(planWs.rewards.take(20).map { r ->
+                obj("id" to r.id, "title" to r.title, "costPoints" to r.costPoints, "redeemedCount" to r.redeemedCount)
             })
+        )
+        val recurringObj = obj(
+            "monthlyBudgetCny" to runCatching { store.monthlyBudgetCny()?.stripTrailingZeros()?.toPlainString() }.getOrNull(),
+            "rules" to JSONArray(runCatching { store.recurringRules() }.getOrDefault(emptyList()).map { it.toJson() })
         )
         val context = obj(
             "appearance" to ThemeRepository(store).appearance(),
@@ -1180,6 +1197,7 @@ class AtlasModel(app:Application):AndroidViewModel(app) {
             "workspaceFiles" to JSONArray(workspaceFiles),
             "financialOverview" to financeOverview,
             "planMode" to planSummaryObj,
+            "recurringAndBudget" to recurringObj,
             "sessionHandoff" to handoff.ifBlank { null },
             "selectedObjectId" to settings.prefs.getString("selected", ""),
             "currentPage" to currentPage,

@@ -563,15 +563,18 @@ internal fun AtlasStore.dismissCatchUpSummaryDirect() = runPlanTx { db ->
     savePlanMetaJson(db, meta)
 }
 
-/** 原子打卡 / 推进周目标 / 取消今日打卡。 */
+/** 原子打卡 / 推进周目标 / 取消今日打卡（可选记录 AI 语义核验依据）。 */
 internal fun AtlasStore.toggleOrAdvancePlanDirect(
     planId: String,
-    today: LocalDate = LocalDate.now()
+    today: LocalDate = LocalDate.now(),
+    evidenceNote: String = ""
 ): PlanActionResult = runPlanTx { db ->
     val plan = loadPlanRow(db, planId) ?: error("未找到该计划")
     val key = PlanEngine.periodKey(plan, today)
     val curBalance = currentStarlightBalance(db)
     val t = now()
+    val cleanEvidence = evidenceNote.trim().take(80)
+    val evSuffix = if (cleanEvidence.isNotBlank()) " · $cleanEvidence" else ""
 
     if (plan.kind == PlanKind.WEEKLY) {
         val curCount = plan.weeklyProgress[key] ?: if (key in plan.completedPeriods) plan.weeklyTarget else 0
@@ -592,17 +595,25 @@ internal fun AtlasStore.toggleOrAdvancePlanDirect(
                 val refund = if (wasFailed) actualPenaltyInDb(db, plan.id, key, plan.penaltyPoints) else 0
                 val delta = plan.rewardPoints + refund
                 val nextBalance = curBalance + delta
-                upsertPlanLogRow(db, plan.id, key, PlanPeriodStatus.COMPLETED, nextCount, settled = true, timestamp = t)
+                upsertPlanLogRow(
+                    db, plan.id, key, PlanPeriodStatus.COMPLETED, nextCount,
+                    settled = true, autoTriggered = cleanEvidence.isNotBlank(), note = cleanEvidence, timestamp = t
+                )
                 insertLedgerRow(
                     db,
                     StarlightEntry(
-                        uid(), plan.id, "${plan.title}（本周达标 $nextCount/${plan.weeklyTarget}）",
-                        delta, nextBalance, if (refund > 0) StarlightReason.MAKEUP else StarlightReason.COMPLETE, key, t
+                        uid(), plan.id, "${plan.title}（本周达标 $nextCount/${plan.weeklyTarget}$evSuffix）",
+                        delta, nextBalance,
+                        if (refund > 0) StarlightReason.MAKEUP else if (cleanEvidence.isNotBlank()) StarlightReason.AUTO_COMPLETE else StarlightReason.COMPLETE,
+                        key, t
                     )
                 )
                 PlanActionResult(planWorkspace(), delta, "本周目标「${plan.title}」已达标！+$delta 星辉", true)
             } else {
-                upsertPlanLogRow(db, plan.id, key, PlanPeriodStatus.IN_PROGRESS, nextCount, settled = false, timestamp = t)
+                upsertPlanLogRow(
+                    db, plan.id, key, PlanPeriodStatus.IN_PROGRESS, nextCount,
+                    settled = false, autoTriggered = cleanEvidence.isNotBlank(), note = cleanEvidence, timestamp = t
+                )
                 PlanActionResult(planWorkspace(), 0, "「${plan.title}」本周进度 $nextCount/${plan.weeklyTarget}", false)
             }
         }
@@ -621,12 +632,21 @@ internal fun AtlasStore.toggleOrAdvancePlanDirect(
             val refund = if (wasFailed) actualPenaltyInDb(db, plan.id, key, plan.penaltyPoints) else 0
             val delta = plan.rewardPoints + refund
             val nextBalance = curBalance + delta
-            upsertPlanLogRow(db, plan.id, key, PlanPeriodStatus.COMPLETED, 1, settled = true, timestamp = t)
+            upsertPlanLogRow(
+                db, plan.id, key, PlanPeriodStatus.COMPLETED, 1,
+                settled = true, autoTriggered = cleanEvidence.isNotBlank(), note = cleanEvidence, timestamp = t
+            )
+            val ledgerTitle = when {
+                wasFailed -> "${plan.title}（改判完成并返还扣分$evSuffix）"
+                cleanEvidence.isNotBlank() -> "${plan.title}（$cleanEvidence）"
+                else -> plan.title
+            }
             insertLedgerRow(
                 db,
                 StarlightEntry(
-                    uid(), plan.id, if (wasFailed) "${plan.title}（改判完成并返还扣分）" else plan.title,
-                    delta, nextBalance, if (wasFailed) StarlightReason.MAKEUP else StarlightReason.COMPLETE, key, t
+                    uid(), plan.id, ledgerTitle, delta, nextBalance,
+                    if (wasFailed) StarlightReason.MAKEUP else if (cleanEvidence.isNotBlank()) StarlightReason.AUTO_COMPLETE else StarlightReason.COMPLETE,
+                    key, t
                 )
             )
             val msg = if (wasFailed) "已改判完成「${plan.title}」，返还并奖励 +$delta 星辉" else "完成「${plan.title}」！+$delta 星辉"
@@ -638,7 +658,8 @@ internal fun AtlasStore.toggleOrAdvancePlanDirect(
 /** 原子标记当期未完成并结算扣分。 */
 internal fun AtlasStore.markPlanFailedDirect(
     planId: String,
-    today: LocalDate = LocalDate.now()
+    today: LocalDate = LocalDate.now(),
+    evidenceNote: String = ""
 ): PlanActionResult = runPlanTx { db ->
     val plan = loadPlanRow(db, planId) ?: error("未找到该计划")
     val key = PlanEngine.periodKey(plan, today)
@@ -650,11 +671,13 @@ internal fun AtlasStore.markPlanFailedDirect(
     val delta = -(plan.penaltyPoints + revokeReward)
     val nextBalance = curBalance + delta
     val t = now()
-    upsertPlanLogRow(db, plan.id, key, PlanPeriodStatus.FAILED, 0, settled = true, timestamp = t)
+    val cleanEvidence = evidenceNote.trim().take(80)
+    val suffix = if (cleanEvidence.isNotBlank()) " · $cleanEvidence" else ""
+    upsertPlanLogRow(db, plan.id, key, PlanPeriodStatus.FAILED, 0, settled = true, note = cleanEvidence, timestamp = t)
     if (delta != 0) {
         insertLedgerRow(
             db,
-            StarlightEntry(uid(), plan.id, "${plan.title}（未完成）", delta, nextBalance, StarlightReason.FAIL, key, t)
+            StarlightEntry(uid(), plan.id, "${plan.title}（未完成$suffix）", delta, nextBalance, StarlightReason.FAIL, key, t)
         )
     }
     val msg = if (delta < 0) "已将「${plan.title}」记为未完成，${delta} 星辉" else "已将「${plan.title}」记为未完成"
