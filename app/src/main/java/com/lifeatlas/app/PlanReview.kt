@@ -27,26 +27,34 @@ object PlanReview {
         for (step in steps) {
             step.remove("metricChoices")
             step.remove("metricConfirmed")
-            if (step.s("actionId") != "atlas.record") continue
+            if (!standalone || step.s("actionId") != "atlas.record") continue
             val args = step.getJSONObject("args")
             val target = metrics.firstOrNull { it.s("id") == args.s("metricId") } ?: continue
             val config = JSONObject(target.s("config"))
             val unit = config.s("unit")
-            val dimension = Units.dimension(unit)
-            val role = config.s("role").takeUnless { it == "sleep" }.orEmpty()
             val fields = config.optJSONArray("fields")?.toString() ?: "[]"
-            val expression = config.optJSONObject("expression")?.toString()
-            val candidates = metrics.filter { candidate ->
+            val matchedNames = metrics.mapNotNull { candidate ->
                 val other = JSONObject(candidate.s("config"))
-                other.s("kind") == config.s("kind") &&
-                    other.s("role").takeUnless { it == "sleep" }.orEmpty() == role &&
-                    (other.s("unit") == unit || dimension != null && Units.dimension(other.s("unit")) == dimension) &&
+                val aliases = other.optJSONArray("aliases") ?: JSONArray()
+                val names = listOf(candidate.s("title")) + (0 until aliases.length()).map { aliases.optString(it) }
+                val matched = names.filter { it.isNotBlank() && source.contains(it, ignoreCase = true) }
+                    .maxByOrNull { it.length }
+                if (matched != null &&
+                    other.s("kind") == config.s("kind") && other.s("role") == config.s("role") &&
+                    (other.s("unit") == unit || Units.dimension(unit)?.let { it == Units.dimension(other.s("unit")) } == true) &&
                     (other.optJSONArray("fields")?.toString() ?: "[]") == fields &&
-                    other.optJSONObject("expression")?.toString() == expression
+                    other.optJSONObject("expression")?.toString() == config.optJSONObject("expression")?.toString()
+                ) candidate to matched else null
             }
-            if (candidates.size < 2) continue
-            val named = candidates.filter { it.s("title").isNotBlank() && source.contains(it.s("title"), ignoreCase = true) }
-            if (standalone && named.singleOrNull()?.s("id") == target.s("id")) continue
+            val candidates = matchedNames.filter { (candidate, matched) ->
+                val shadowedByLonger = matchedNames.any { (other, otherMatch) ->
+                    other !== candidate && otherMatch.length > matched.length &&
+                        otherMatch.contains(matched, ignoreCase = true) &&
+                        source.replace(otherMatch, "", ignoreCase = true).contains(matched, ignoreCase = true).not()
+                }
+                !shadowedByLonger
+            }.map { it.first }
+            if (candidates.size < 2 || target !in candidates) continue
             // Anchor the submitted quantity to the unit in which it was proposed.
             if (args.s("value").isNotBlank() && args.s("unit").isBlank()) args.put("unit", unit)
             step.put("metricChoices", JSONArray(candidates.map { it.s("id") }))
@@ -69,32 +77,21 @@ object PlanReview {
         val config = JSONObject(metric.s("config", "{}"))
         return runCatching {
             val fields = args.optJSONObject("fields") ?: JSONObject()
-            recordValue(args, fields, config)?.stripTrailingZeros()?.toPlainString() ?: "待补数值"
+            val resolved = recordValue(args, fields, config)
+            if (resolved != null) resolved.stripTrailingZeros().toPlainString()
+            else if (extractDisplayFields(fields, config).isNotEmpty()) {
+                formatDisplayValueWithFields(null, config.s("unit"), args.s("startAt"), args.s("endAt"), fields, config)
+            } else "待补数值"
         }.getOrDefault("请核对数值")
     }
     fun totals(plan:JSONObject,objects:List<JSONObject>):List<String> {
         val groups=linkedMapOf<String,Pair<BigDecimal,Int>>()
+        val imageImport=plan.optBoolean("imageImport")
         (plan.optJSONArray("steps") ?: JSONArray()).objects().filter{it.s("actionId")=="atlas.record"}.forEach{step->
             val a=step.optJSONObject("args") ?: JSONObject();val m=metric(plan,a,objects);val number=value(m,a).toBigDecimalOrNull() ?: return@forEach
             val c=JSONObject(m.s("config","{}"));if(c.s("kind")!="CHANGE" || c.s("aggregate","SUM")!="SUM")return@forEach
             val key=m.s("title")+" · "+unit(m);val old=groups[key] ?: (BigDecimal.ZERO to 0);groups[key]=(old.first+number) to (old.second+1)
         }
-        return groups.filterValues{it.second>1}.map{(key,v)->"$key：${v.first.stripTrailingZeros().toPlainString()}（${v.second}笔）"}
-    }
-    fun validateImageImport(plan:JSONObject,source:String) {
-        val steps=plan.optJSONArray("steps") ?: error("图片识别未产生记录")
-        require(steps.length()>0){"图片中暂无可确认的记录"}
-        val allowed=setOf("atlas.record","atlas.createObject","atlas.createEvent")
-        steps.objects().forEach{step->
-            val id=step.s("actionId");require(id in allowed){"识别图片只需整理记录，请去掉额外功能后重试"}
-            val a=step.optJSONObject("args") ?: JSONObject()
-            if(id=="atlas.createObject")require(a.s("type") in setOf("PROJECT","METRIC")){"图片导入不创建额外页面或目录"}
-            if(id=="atlas.record") {
-                require(a.s("value").isBlank() || a.s("value").toBigDecimalOrNull()!=null){"有记录的数值格式无效"}
-                require(runCatching{LocalDate.parse(a.s("date"))}.isSuccess){"有记录尚未确定发生日期，请补充日期"}
-                val evidence=a.s("sourceExcerpt").filterNot{it.isWhitespace()}
-                require(evidence.isNotBlank() && source.filterNot{it.isWhitespace()}.contains(evidence)){"有记录缺少图片原文依据，请重新识别"}
-            }
-        }
+        return groups.filterValues{it.second>1 || imageImport}.map{(key,v)->"$key：${displayDecimal(v.first)}（${v.second}笔）"}
     }
 }

@@ -11,14 +11,26 @@ android {
         minSdk = 31
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         targetSdk = 36
-        versionCode = providers.gradleProperty("atlasVersionCode").orElse("3").get().toInt()
-        versionName = "0.3.0-test"
+        versionCode = providers.gradleProperty("atlasVersionCode").orElse("37").get().toInt()
+        versionName = providers.gradleProperty("atlasVersionName").orElse("0.4.5").get()
+        buildConfigField("String", "UPDATE_REPO", "\"Azi599/LifeAtlas\"")
         manifestPlaceholders["appLabel"] = "Life Atlas"
+    }
+    signingConfigs {
+        getByName("debug") {
+            val lockedKeystore = file("D:/ai-projects/LifeAtlas/signing/atlas-local-signing.keystore")
+            if (lockedKeystore.exists()) {
+                storeFile = lockedKeystore
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
     }
     buildTypes {
         getByName("debug") {
             applicationIdSuffix = ".test"
-            manifestPlaceholders["appLabel"] = "Life Atlas 实测"
+            manifestPlaceholders["appLabel"] = "Life Atlas"
         }
     }
     flavorDimensions += "distribution"
@@ -31,7 +43,6 @@ android {
     kotlinOptions { jvmTarget = "17" }
 }
 dependencies {
-    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")
     testImplementation("junit:junit:4.13.2")

@@ -15,11 +15,73 @@ fun JSONObject.s(key:String, fallback:String="") = if(isNull(key)) fallback else
 fun JSONObject.copyJson() = JSONObject(toString())
 fun decimal(value:String):BigDecimal { require(value.length<=100) { "数值过长" };return value.toBigDecimal().also { require(it.precision()<=80 && kotlin.math.abs(it.scale())<=80) { "数值超出精度范围" } } }
 val kinds=setOf("SNAPSHOT","CHANGE","ALLOCATION")
-val objectTypes=setOf("WORKSPACE","FOLDER","PROJECT","METRIC","DASHBOARD","VIEW","WORKFLOW")
+val objectTypes=setOf("WORKSPACE","FOLDER","PROJECT","METRIC","DASHBOARD","VIEW","WORKFLOW",DataLogicContracts.TYPE_ASSET_GROUP)
 val aggregateMethods=setOf("SUM","MEAN","WEIGHTED_MEAN","LAST_SNAPSHOT","UNION_DURATION","MEDIAN","MIN","MAX","COUNT")
+
+internal fun isSleepMetric(title: String, config: JSONObject): Boolean {
+    if (config.s("role") == "sleep") return true
+    if (config.s("kind") != "ALLOCATION" || !Units.isTime(config.s("unit"))) return false
+    val aliases = config.optJSONArray("aliases")?.let { arr ->
+        (0 until arr.length()).map { arr.optString(it) }
+    }.orEmpty()
+    return (listOf(title) + aliases).any { name ->
+        val trimmed = name.trim()
+        !trimmed.contains("睡前") && (trimmed.contains("睡眠") || trimmed.contains("睡觉") ||
+            trimmed.contains("入睡") || trimmed.contains("午睡") || trimmed.contains("小睡") ||
+            trimmed.contains("午休") || trimmed.contains("夜睡") || trimmed.equals("sleep", ignoreCase = true))
+    }
+}
+
+internal fun parseIsoInstant(raw: String): Instant {
+    val text = raw.trim().replace(' ', 'T')
+    return runCatching { Instant.parse(text) }
+        .getOrElse { OffsetDateTime.parse(text).toInstant() }
+}
+
+internal fun shiftInstantPreserveLocalTime(instantIso: String, shiftDays: Long, zone: ZoneId): Instant? {
+    val parsed = Instant.parse(instantIso)
+    if (shiftDays == 0L) return parsed
+    val movedLocal = parsed.atZone(zone).toLocalDateTime().plusDays(shiftDays)
+    return zone.rules.getValidOffsets(movedLocal).singleOrNull()?.let(movedLocal::toInstant)
+}
+
+internal fun normalizeInstantArg(
+    raw: String,
+    fallbackDate: LocalDate,
+    zone: ZoneId,
+    afterInstant: Instant? = null
+): Instant? {
+    val text = raw.trim()
+    if (text.isBlank()) return null
+    runCatching { return Instant.parse(text) }
+    runCatching { return OffsetDateTime.parse(text).toInstant() }
+    runCatching {
+        val normalized = text.replace(' ', 'T')
+        val ldt = LocalDateTime.parse(normalized)
+        val offsets = zone.rules.getValidOffsets(ldt)
+        if (offsets.isNotEmpty()) return ldt.toInstant(offsets.first())
+    }
+    val clockMatch = Regex("^(\\d{1,2}):(\\d{2})(?::(\\d{2}))?$").matchEntire(text) ?: return null
+    val h = clockMatch.groupValues[1].toIntOrNull()?.takeIf { it in 0..23 } ?: return null
+    val m = clockMatch.groupValues[2].toIntOrNull()?.takeIf { it in 0..59 } ?: return null
+    val s = clockMatch.groupValues[3].toIntOrNull()?.takeIf { it in 0..59 } ?: 0
+    val localTime = LocalTime.of(h, m, s)
+    var day = fallbackDate
+    var candidate = day.atTime(localTime).let { dt ->
+        zone.rules.getValidOffsets(dt).firstOrNull()?.let { dt.toInstant(it) }
+    } ?: return null
+    if (afterInstant != null && candidate < afterInstant) {
+        day = day.plusDays(1)
+        candidate = day.atTime(localTime).let { dt ->
+            zone.rules.getValidOffsets(dt).firstOrNull()?.let { dt.toInstant(it) }
+        } ?: return null
+    }
+    return candidate
+}
 fun validateMetric(config:JSONObject) {
     require(config.toString().length<=256000){"指标定义过大"}
     require(config.s("kind") in kinds) { "请选择记录方式" }
+    metricCalculation(config)
     if(config.s("kind")=="ALLOCATION")require(Units.isTime(config.s("unit"))){"时长单位请选择秒、分钟或小时"}
     when(config.s("role")){"balance"->require(config.s("kind")=="SNAPSHOT");"income","expense","accountChange"->require(config.s("kind")=="CHANGE");"sleep"->require(config.s("kind")=="ALLOCATION")}
     if(config.s("role") in setOf("balance","income","expense","accountChange"))
@@ -135,19 +197,44 @@ private fun signedRecordValue(value: BigDecimal, fields: JSONObject, config: JSO
     val signed = if (fields.s("flow") == "transfer") value else when (role) {
         "expense" -> if (fields.s("flow") == "refund") value.abs() else value.abs().negate()
         "income" -> value.abs()
+        "accountChange" -> when (fields.s("flow")) {
+            "expense" -> value.abs().negate()
+            "income", "refund" -> value.abs()
+            else -> value
+        }
         else -> value
     }
     if (role !in setOf("income", "expense", "balance", "accountChange")) return signed
     val places = config.optInt("decimalPlaces", 2)
     require(places in 0..8)
-    return signed.setScale(places, java.math.RoundingMode.UNNECESSARY)
+    val stripped = signed.stripTrailingZeros()
+    val actualScale = stripped.scale().coerceAtLeast(0)
+    if (actualScale <= places) {
+        return stripped.setScale(places, java.math.RoundingMode.UNNECESSARY)
+    }
+    if (actualScale <= 8) {
+        return stripped.setScale(actualScale, java.math.RoundingMode.UNNECESSARY)
+    }
+    return stripped.setScale(8, java.math.RoundingMode.HALF_UP)
 }
 
-internal fun recordValue(args: JSONObject, fields: JSONObject, config: JSONObject): BigDecimal? {
+internal fun isHumanBodyWeightMetric(metricTitle: String, config: JSONObject): Boolean {
+    if (config.s("kind") != "SNAPSHOT") return false
+    if (Units.dimension(config.s("unit")) != "mass") return false
+    if (config.s("role") in setOf("bodyWeight", "body_weight")) return true
+    val cleanTitle = java.text.Normalizer.normalize(metricTitle, java.text.Normalizer.Form.NFKC).trim()
+    if (cleanTitle.isBlank()) return false
+    val excluded = Regex("差|变化|增减|增重|减重|目标|举重|杠铃|哑铃|深蹲|卧推|硬拉|货物|包裹|快递|行李|宠物|猫|狗|库存|货重")
+    if (excluded.containsMatchIn(cleanTitle)) return false
+    return Regex("体重|晨间体重|睡前体重|体脂体重|净重体重|body\\s*weight", RegexOption.IGNORE_CASE)
+        .containsMatchIn(cleanTitle)
+}
+
+internal fun recordValue(args: JSONObject, fields: JSONObject, config: JSONObject, metricTitle: String = ""): BigDecimal? {
     var value = args.s("value").takeIf { it.isNotBlank() }?.let(::decimal)
     val unit = config.s("unit")
     val sourceUnit = args.s("unit")
-    if (value != null && sourceUnit.isNotBlank()) value = Units.convert(value, sourceUnit, unit)
+    if (value != null && sourceUnit.isNotBlank() && unit.isNotBlank()) value = Units.convert(value, sourceUnit, unit)
     val expression = config.optJSONObject("expression")
     if (expression != null) {
         val variables = fields.keys().asSequence().mapNotNull { key ->
@@ -163,15 +250,22 @@ internal fun recordValue(args: JSONObject, fields: JSONObject, config: JSONObjec
         val to = Instant.parse(end)
         require(config.s("kind") == "ALLOCATION" && to >= from) { "请核对起止时间" }
         val duration = Units.convert(secondsBetween(from, to), "s", unit)
-        require(value == null || value.compareTo(duration) == 0) { "时长与起止区间不一致" }
+        val allowDistinct = args.optBoolean("allowDurationMismatch") ||
+            fields.s("_durationMode") in setOf("net", "manual")
+        require(value == null || allowDistinct || value.compareTo(duration) == 0) { "时长与起止区间不一致" }
         value = value ?: duration
     }
     require(config.s("kind") != "ALLOCATION" || value == null || value >= BigDecimal.ZERO) { "时长不能为负" }
-    value?.let{validateMetricValue(config,it)}
+    value?.let { validateMetricValue(config, it, metricTitle) }
     return value
 }
 
-internal fun validateMetricValue(config:JSONObject,value:BigDecimal) {
+internal fun validateMetricValue(config: JSONObject, value: BigDecimal, metricTitle: String = "") {
+    if (isHumanBodyWeightMetric(metricTitle, config)) {
+        require(value > BigDecimal.ZERO) {
+            "人体体重测量值必须大于 0（已拒绝无效数值 ${value.stripTrailingZeros().toPlainString()}，未记录）"
+        }
+    }
     config.s("minimum").takeIf{it.isNotBlank()}?.let{require(value>=decimal(it)){"数值低于最小值 $it"}}
     config.s("maximum").takeIf{it.isNotBlank()}?.let{require(value<=decimal(it)){"数值高于最大值 $it"}}
     val maxPlaces=config.optInt("decimalPlaces",-1)
@@ -193,17 +287,36 @@ object Units {
     private val definitions=mapOf(
         "kg" to ("mass" to "1000"),"千克" to ("mass" to "1000"),"公斤" to ("mass" to "1000"),"斤" to ("mass" to "500"),"g" to ("mass" to "1"),"克" to ("mass" to "1"),"mg" to ("mass" to "0.001"),
         "L" to ("volume" to "1000"),"升" to ("volume" to "1000"),"ml" to ("volume" to "1"),"毫升" to ("volume" to "1"),
+        "kWh" to ("energy" to "1000"),"千瓦时" to ("energy" to "1000"),"度电" to ("energy" to "1000"),
+        "Wh" to ("energy" to "1"),"瓦时" to ("energy" to "1"),
+        "kcal" to ("energy_diet" to "1"),"千卡" to ("energy_diet" to "1"),"大卡" to ("energy_diet" to "1"),"卡路里" to ("energy_diet" to "1"),
+        "kJ" to ("energy_diet" to "0.239006"),"千焦" to ("energy_diet" to "0.239006"),
         "h" to ("time" to "3600"),"小时" to ("time" to "3600"),"min" to ("time" to "60"),"分钟" to ("time" to "60"),"d" to ("time" to "86400"),"天" to ("time" to "86400"),"s" to ("time" to "1"),"秒" to ("time" to "1"),
         "CNY" to ("CNY" to "1"),"元" to ("CNY" to "1"),"人民币" to ("CNY" to "1"),"块" to ("CNY" to "1"),"块钱" to ("CNY" to "1"),"分" to ("CNY" to "0.01"),
         "℃" to ("celsius" to "1"),"°C" to ("celsius" to "1"),"摄氏度" to ("celsius" to "1"),
         "mm" to ("length" to "1"),"毫米" to ("length" to "1"),"cm" to ("length" to "10"),"厘米" to ("length" to "10"),
-        "m" to ("length" to "1000"),"米" to ("length" to "1000"),"km" to ("length" to "1000000"),"公里" to ("length" to "1000000")
+        "m" to ("length" to "1000"),"米" to ("length" to "1000"),"km" to ("length" to "1000000"),"公里" to ("length" to "1000000"),
+        "bpm" to ("heart_rate" to "1"),"次/分" to ("heart_rate" to "1"),"次/分钟" to ("heart_rate" to "1"),"次每分" to ("heart_rate" to "1"),"次每分钟" to ("heart_rate" to "1"),"下/分" to ("heart_rate" to "1"),"下每分" to ("heart_rate" to "1"),
+        "%" to ("percent" to "1"),"％" to ("percent" to "1"),
+        "步" to ("steps" to "1"),"步数" to ("steps" to "1"),
+        "页" to ("pages" to "1"),"杯" to ("cups" to "1"),
+        "次" to ("count" to "1"),"回" to ("count" to "1"),
+        "组" to ("sets" to "1"),"份" to ("servings" to "1"),
+        "枚" to ("pieces" to "1"),"颗" to ("pieces" to "1"),"支" to ("pieces" to "1"),
+        "幅" to ("works" to "1"),"首" to ("works" to "1"),"篇" to ("works" to "1"),
+        "局" to ("matches" to "1"),"场" to ("matches" to "1"),"件" to ("items" to "1")
     )
     fun convert(value:BigDecimal,from:String,to:String):BigDecimal {if(from==to) return value;val f=definitions[from] ?: error("未知单位 $from");val t=definitions[to] ?: error("未知单位 $to");require(f.first==t.first){"单位维度不匹配"};val numerator=value.multiply(f.second.toBigDecimal());return try{numerator.divide(t.second.toBigDecimal())}catch(_:ArithmeticException){numerator.divide(t.second.toBigDecimal(),MathContext(24))}}
     fun knownUnits(): Set<String> = definitions.keys
     fun dimension(unit:String)=definitions[unit]?.first
     fun isTime(unit:String)=definitions[unit]?.first=="time"
     fun currency(unit:String)=definitions[unit]?.first?.takeIf{it=="CNY"} ?: unit
+    fun sameDimensionUnits(unit: String): Set<String> {
+        val clean = unit.trim()
+        if (clean.isEmpty()) return emptySet()
+        val dim = definitions[clean]?.first ?: return setOf(clean)
+        return definitions.filterValues { it.first == dim }.keys
+    }
 }
 
 fun validateFields(config:JSONObject,fields:JSONObject,allowIncomplete:Boolean=false) {
@@ -225,10 +338,11 @@ fun timerIntervals(timer:JSONObject,context:android.content.Context):List<Pair<I
     if(timer.s("running_at").isNotEmpty()) {val start=Instant.parse(timer.s("running_at"));val sameBoot=timer.optInt("boot_count",-1)==android.provider.Settings.Global.getInt(context.contentResolver,"boot_count",0);val end=if(sameBoot && !timer.isNull("elapsed_start"))start.plusMillis((android.os.SystemClock.elapsedRealtime()-timer.getLong("elapsed_start")).coerceAtLeast(0))else maxOf(start,Instant.now());periods.add(start to end)}
     return periods
 }
-fun timerDaily(timer:JSONObject,config:JSONObject,context:android.content.Context):Map<String,BigDecimal> {
+fun timerDaily(timer:JSONObject,config:JSONObject,context:android.content.Context,title:String=""):Map<String,BigDecimal> {
     val zone=ZoneId.of(timer.s("zone"));val result=linkedMapOf<String,BigDecimal>()
+    val sleep = isSleepMetric(title, config)
     timerIntervals(timer,context).forEach{(start,end)->
-        val slices=if(config.s("role")=="sleep") mapOf(Instant.parse(timer.s("created_at")).atZone(zone).toLocalDate() to (start to end)) else MathEngine.splitByDate(start,end,zone).keys.associateWith{d->maxOf(start,d.atStartOfDay(zone).toInstant()) to minOf(end,d.plusDays(1).atStartOfDay(zone).toInstant())}
+        val slices=if(sleep) mapOf(Instant.parse(timer.s("created_at")).atZone(zone).toLocalDate() to (start to end)) else MathEngine.splitByDate(start,end,zone).keys.associateWith{d->maxOf(start,d.atStartOfDay(zone).toInstant()) to minOf(end,d.plusDays(1).atStartOfDay(zone).toInstant())}
         slices.forEach{(date,span)->val value=Units.convert(secondsBetween(span.first,span.second),"s",config.s("unit"));result[date.toString()]=(result[date.toString()] ?: BigDecimal.ZERO)+value}
     };return result
 }

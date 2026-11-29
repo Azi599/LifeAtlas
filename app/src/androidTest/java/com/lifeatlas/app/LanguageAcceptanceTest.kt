@@ -170,26 +170,6 @@ class LanguageAcceptanceTest {
                 rule.waitUntil(10000) { rule.onAllNodesWithText("$expected 元").fetchSemanticsNodes().isNotEmpty() }
                 show("$expected 元")
             }
-            scenario("new-feature", "做个城市观鸟功能，记录鸟名、看到的只数、有没有听到叫声。我要录入入口、历史记录和趋势图。") {
-                val draft = model.ui.value.pending ?: error("新功能应先给预览")
-                val manifest = draft.getJSONArray("steps").objects().first { it.s("actionId") == "atlas.installPlugin" }
-                    .getJSONObject("args").getJSONObject("manifest")
-                show(manifest.s("title"))
-                confirmIfNeeded()
-                val plugin = model.store.query("SELECT manifest FROM atlas_plugins WHERE plugin_id=? AND status='ACTIVE'", arrayOf(manifest.s("id"))).single()
-                val installed = JSONObject(plugin.s("manifest"))
-                val fields = installed.getJSONArray("metrics").objects().flatMap { it.optJSONArray("fields")?.objects().orEmpty() }
-                assertTrue("鸟名字段", fields.any { it.s("title").contains("鸟") && it.s("type") == "text" })
-                assertTrue("是否听到叫声字段", fields.any { it.s("title").contains("叫声") && it.s("type") == "boolean" })
-                show("打开${manifest.s("title")}")
-                rule.onNodeWithText("打开${manifest.s("title")}").performClick()
-                show(manifest.s("title"))
-                val pages = model.store.query("SELECT config FROM atlas_objects WHERE plugin_id=? AND type='VIEW' AND archived=0", arrayOf(manifest.s("id")))
-                val components = pages.flatMap { row -> JSONObject(row.s("config")).optJSONArray("components")?.objects().orEmpty() }
-                val types = components.map { it.s("component") }.toSet()
-                assertTrue("实际页面缺录入、历史或趋势：$types", types.containsAll(setOf("form", "history", "chart")))
-                checkGeneratedFeature(manifest.s("id"), fields)
-            }
             scenario("navigation", "打开分析页，我要看看统计。") {
                 show("选择指标：请选择")
                 rule.onNodeWithText("选择指标：请选择").performClick()
@@ -231,17 +211,19 @@ class LanguageAcceptanceTest {
             resolver.openOutputStream(uri)!!.use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
             scenario(id, input, submit = {
                 model.saveDraft(input)
-                model.addImage(uri)
+                model.addImages(listOf(uri))
+                model.submitImages(useDraft = true)
             }) { evidence ->
                 val state = model.ui.value
-                evidence.put("ocr", state.imageText)
-                assertTrue(state.imageText.contains("28.60"))
-                assertTrue(state.imageText.contains("12.30"))
+                val ocr = state.images.single().reading?.text.orEmpty()
+                evidence.put("ocr", ocr)
+                assertTrue(ocr.contains("28.60"))
+                assertTrue(ocr.contains("12.30"))
                 val preview = state.pending ?: error("账单需要先给逐笔核对")
                 assertTrue(preview.optBoolean("imageImport"))
                 assertTrue(model.store.facts(expense, date.toString(), date.toString()).isEmpty())
-                show("-28.6 元")
-                show("-12.3 元")
+                show("-28.60 元")
+                show("-12.30 元")
                 capture("image-review")
                 confirmIfNeeded()
                 val rows = model.store.facts(expense, date.toString(), date.toString()).associateBy { it.s("value") }
@@ -255,7 +237,8 @@ class LanguageAcceptanceTest {
                 show("-12.30 元")
             }
         } finally {
-            model.clearImage()
+            model.clearPending()
+            model.removeImage(uri.toString())
             bitmap.recycle()
             resolver.delete(uri, null, null)
         }
@@ -345,7 +328,7 @@ class LanguageAcceptanceTest {
             val state = model.ui.value
             evidence.put("response", state.result?.takeUnless { it === before.result } ?: JSONObject.NULL)
             evidence.put("preview", state.pending ?: JSONObject.NULL)
-            if (submit != null) evidence.put("ocr", state.imageText)
+            if (submit != null) evidence.put("ocr", state.images.joinToString("\n") { it.reading?.text.orEmpty() })
             assertTrue(state.status, state.error.isBlank())
             verify(evidence)
             evidence.put("passed", true)

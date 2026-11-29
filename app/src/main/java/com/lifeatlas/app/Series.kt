@@ -1,34 +1,71 @@
 package com.lifeatlas.app
 
 import org.json.JSONObject
-import org.json.JSONArray
-import java.math.BigDecimal
-import java.math.MathContext
-import java.time.*
+import java.time.LocalDate
+import java.time.temporal.ChronoUnit
 
-private class DailyBucket {
-    var count=0L;var missing=0L;var sum=BigDecimal.ZERO;var last:BigDecimal?=null;var weighted=BigDecimal.ZERO;var weights=BigDecimal.ZERO
-    var min:BigDecimal?=null;var max:BigDecimal?=null;val values=mutableListOf<BigDecimal>();val intervals=mutableListOf<Pair<Long,Long>>()
-    fun add(value:BigDecimal?,weight:BigDecimal?,method:String) {if(value==null){missing++;return};count++;sum+=value;last=value;min=min?.min(value) ?: value;max=max?.max(value) ?: value;if(method=="MEDIAN")values.add(value);if(weight!=null){require(weight>=BigDecimal.ZERO);weighted+=value*weight;weights+=weight}}
-    fun result(method:String):BigDecimal?=when(method){"COUNT"->(count+missing).toBigDecimal();"UNION_DURATION"->if(intervals.isEmpty())null else MathEngine.union(intervals).toBigDecimal().movePointLeft(3);"WEIGHTED_MEAN"->if(weights.signum()==0)null else weighted.divide(weights,MathContext.DECIMAL128);"LAST_SNAPSHOT"->last;"MIN"->min;"MAX"->max;"MEDIAN"->MathEngine.median(values);"MEAN"->if(count==0L)null else sum.divide(count.toBigDecimal(),MathContext.DECIMAL128);else->if(count==0L)null else sum}
-}
-fun AtlasStore.dailySeries(metric:String,from:String,to:String,methodOverride:String?=null):List<JSONObject> = synchronized(this) {
-    val begin=LocalDate.parse(from);val finish=LocalDate.parse(to);require(begin<=finish && java.time.temporal.ChronoUnit.DAYS.between(begin,finish)<=36600){"日期范围无效"}
-    val c=config(metric);val method=(methodOverride ?: c.s("dailyAggregate",if(c.s("kind")=="SNAPSHOT")"LAST_SNAPSHOT" else c.s("aggregate","SUM"))).let{if(it in aggregateMethods)it else "SUM"}
-    val days=sortedMapOf<String,DailyBucket>();val lower=begin.atStartOfDay(ZoneId.systemDefault()).toInstant();val upper=finish.plusDays(1).atStartOfDay(ZoneId.systemDefault()).toInstant()
-    val allocation=c.s("kind")=="ALLOCATION";val split=allocation && c.s("role")!="sleep"
-    val where=if(split)"(local_date BETWEEN ? AND ? OR (start_at IS NOT NULL AND start_at<? AND end_at>?))"else "local_date BETWEEN ? AND ?"
-    val args=if(split)arrayOf(metric,from,to,upper.toString(),lower.toString())else arrayOf(metric,from,to)
-    fun add(date:String,value:BigDecimal?,weight:BigDecimal?=null,start:Instant?=null,end:Instant?=null){if(date<from || date>to)return;val b=days.getOrPut(date){DailyBucket()};b.add(value,weight,method);if(start!=null && end!=null)b.intervals.add(start.toEpochMilli() to end.toEpochMilli())}
-    readableDatabase.rawQuery("SELECT local_date,value,fields_json,start_at,end_at,zone FROM atlas_facts WHERE metric_id=? AND deleted=0 AND $where ORDER BY local_date,occurred_at,created_at,id",args).use{cursor->while(cursor.moveToNext()) {
-        val fields=JSONObject(cursor.getString(2));if(c.s("role") in setOf("income","expense") && fields.s("flow")=="transfer")continue
-        val weight=fields.s("weight").toBigDecimalOrNull();val value=resolvedRecordValue(if(cursor.isNull(1))null else decimal(cursor.getString(1)),fields,c)
-        if(allocation && !cursor.isNull(3) && !cursor.isNull(4)) {
-            val start=Instant.parse(cursor.getString(3));val end=Instant.parse(cursor.getString(4));val zone=ZoneId.of(cursor.getString(5))
-            if(split) {var t=start;while(t<end){val day=t.atZone(zone).toLocalDate();val next=minOf(end,day.plusDays(1).atStartOfDay(zone).toInstant());val duration=Units.convert(secondsBetween(t,next),"s",c.s("unit"));add(day.toString(),duration,weight,t,next);t=next}}
-            else add(cursor.getString(0),value,weight,start,end)
-        } else add(cursor.getString(0),value,weight)
-    }}
-    if(allocation)query("SELECT * FROM atlas_timers WHERE metric_id=? AND state!='STOPPED'",arrayOf(metric)).forEach{timer->if(method=="UNION_DURATION") {timerIntervals(timer,appContext).forEach{(start,end)->var t=start;val zone=ZoneId.of(timer.s("zone"));while(t<end){val day=t.atZone(zone).toLocalDate();val next=minOf(end,day.plusDays(1).atStartOfDay(zone).toInstant());add(day.toString(),Units.convert(secondsBetween(t,next),"s",c.s("unit")),start=t,end=next);t=next}}}else timerDaily(timer,c,appContext).forEach{(day,value)->add(day,value)}}
-    days.map{(day,b)->obj("date" to day,"value" to b.result(method)?.let{if(method=="UNION_DURATION")Units.convert(it,"s",c.s("unit"))else it}?.stripTrailingZeros()?.toPlainString(),"count" to b.count,"missingCount" to b.missing,"method" to method)}
+fun AtlasStore.dailySeries(metric: String, from: String, to: String, methodOverride: String? = null): List<JSONObject> =
+    synchronized(this) {
+        val first = LocalDate.parse(from)
+        val last = LocalDate.parse(to)
+        require(first <= last && ChronoUnit.DAYS.between(first, last) <= 36600) { "日期范围无效" }
+        val owner = one("atlas_objects", metric) ?: error("对象不存在")
+        val config = JSONObject(owner.s("config", "{}"))
+        metricCalculation(config)?.let { return@synchronized calculatedSeries(metric, from, to, it) }
+        val composite = owner.s("type") == DataLogicContracts.TYPE_ASSET_GROUP ||
+            isMetricCompositeCarrier(owner, explicitCompositeCarrierIds())
+        val account = config.s("role") == "balance" && config.s("kind") == "SNAPSHOT" &&
+            Units.currency(config.s("unit")) == "CNY"
+        val default = if (composite || config.s("kind") == "SNAPSHOT") "LAST_SNAPSHOT" else config.s("aggregate", "SUM")
+        val method = (methodOverride ?: config.s("dailyAggregate", default)).takeIf { it in aggregateMethods } ?: "SUM"
+        if ((composite && method in setOf("SUM", "LAST_SNAPSHOT")) || account && method == "LAST_SNAPSHOT") {
+            return@synchronized financialPositionSeries(metric, from, to)
+        }
+        evaluateMetric(metric, owner, from, to, method, includeDays = true).days
+    }
+
+private fun AtlasStore.financialPositionSeries(metric: String, from: String, to: String): List<JSONObject> {
+    val group = assetGroups().singleOrNull { spec -> spec.id == metric || spec.carrierMetrics.any { it.s("id") == metric } }
+    val members = group?.members?.map { it.s("id") } ?: listOf(metric)
+    val accounts = resolveAccounts(members)
+    val sourceIds = (members + accounts.flatMap { account ->
+        listOfNotNull(account.snapshotMetric?.s("id")) + account.ledgerMetrics.map { it.s("id") }
+    }).distinct()
+    val days = sortedSetOf<String>()
+    val marks = sourceIds.joinToString(",") { "?" }
+    query("""
+        SELECT DISTINCT f.local_date FROM atlas_facts f JOIN atlas_objects o ON o.id=f.metric_id
+        WHERE f.deleted=0 AND o.archived=0 AND f.local_date BETWEEN ? AND ?
+          AND f.metric_id IN ($marks)
+    """.trimIndent(), (listOf(from, to) + sourceIds).toTypedArray()).forEach { days.add(it.s("local_date")) }
+
+    val categoryIds = metrics().filter { row ->
+        val config = JSONObject(row.s("config", "{}"))
+        config.s("role") in setOf("income", "expense") && Units.currency(config.s("unit")) == "CNY"
+    }.map { it.s("id") }
+    val legacyNames = accounts.filter { !it.explicitLedgerLinked && !it.hasDuplicateName && !it.isAmbiguous }
+        .map { it.name }.filter(String::isNotBlank)
+    if (categoryIds.isNotEmpty()) {
+        val categoryMarks = categoryIds.joinToString(",") { "?" }
+        query("""
+            SELECT local_date, fields_json FROM atlas_facts
+            WHERE deleted=0 AND local_date BETWEEN ? AND ? AND metric_id IN ($categoryMarks)
+        """.trimIndent(), (listOf(from, to) + categoryIds).toTypedArray()).forEach { row ->
+            val fields = JSONObject(row.s("fields_json", "{}"))
+            val accountId = fields.s("_accountMetricId").ifBlank { fields.s("accountId") }
+            val name = normalizeAccountBaseName(fields.s("account").ifBlank { fields.s("accountName") })
+            val relevant = if (accountId.isNotBlank()) accountId in sourceIds
+                else legacyNames.any { it.equals(name, ignoreCase = true) }
+            if (relevant && fields.s("flow") != "transfer") days.add(row.s("local_date"))
+        }
+    }
+    // When the account was quiet throughout the selected dates, show the position at the end.
+    if (days.isEmpty()) days.add(to)
+    return days.map { day ->
+        val result = projectAccountMetric(metric, day)
+        val known = result.s("value").toBigDecimalOrNull()
+        obj("date" to day, "value" to known?.stripTrailingZeros()?.toPlainString(),
+            "method" to "LAST_SNAPSHOT", "status" to result.s("status"), "reason" to result.opt("reason"),
+            "count" to if (known == null) 0 else 1, "missingCount" to if (known == null) 1 else 0)
+    }
 }

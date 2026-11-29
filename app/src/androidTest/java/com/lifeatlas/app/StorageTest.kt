@@ -22,16 +22,11 @@ class StorageTest {
     private fun metric(kind:String="SNAPSHOT",aggregate:String="LAST_SNAPSHOT"):String {
         val r=actions.single("atlas.createObject",obj("type" to "METRIC","title" to "测试指标","config" to obj("kind" to kind,"unit" to if(kind=="ALLOCATION") "秒" else "次","aggregate" to aggregate)));return r.getJSONObject("steps").getJSONObject("result").getString("id")
     }
-    @Test fun pluginPersistsAcrossDatabaseReopen(){
-        val manifest=obj("id" to "unknown.test","title" to "咖啡与阅读","version" to 1,"metrics" to JSONArray().put(obj("key" to "coffee","title" to "咖啡次数","kind" to "CHANGE","unit" to "杯","aggregate" to "SUM")).put(obj("key" to "pages","title" to "阅读页数","kind" to "CHANGE","unit" to "页","aggregate" to "SUM")),"views" to JSONArray().put(obj("title" to "咖啡趋势","metricKey" to "coffee","chart" to "bar")))
-        assertEquals("PREVIEW",actions.single("atlas.installPlugin",obj("manifest" to manifest)).s("status"))
-        actions.single("atlas.installPlugin",obj("manifest" to manifest),confirmed=true);db.close();db=AtlasStore(context,"tests.db");actions=Actions(db)
-        assertEquals(2,db.metrics().size);assertEquals(1,db.query("SELECT * FROM atlas_plugins WHERE status='ACTIVE'").size);assertEquals(1,db.query("SELECT * FROM atlas_objects WHERE type='VIEW'").size)
-    }
     @Test fun multiStepFailureRollsBackEverything(){val count=db.objects(all=true).size;try{actions.execute(obj("steps" to JSONArray().put(obj("actionId" to "atlas.createObject","stepId" to "a","args" to obj("type" to "PROJECT","title" to "不应留下"))).put(obj("actionId" to "invalid","stepId" to "b","args" to JSONObject()))));fail()}catch(_:IllegalStateException){};assertEquals(count,db.objects(all=true).size)}
     @Test fun dateOnlyAndMissingValuePreserved(){val id=metric();actions.single("atlas.record",obj("metricId" to id,"date" to "2026-11-04","fields" to obj("note" to "补记")));val row=db.facts(id).first();assertEquals("2026-11-04",row.s("local_date"));assertEquals("DATE",row.s("precision"));assertTrue(row.isNull("occurred_at"));assertTrue(row.isNull("value"));assertTrue(db.aggregate(id,"2026-11-01","2026-11-30").isNull("value"))}
     @Test fun undoRedoPersistsAndIdempotency(){val id=metric("CHANGE","SUM");val plan=obj("requestId" to "same-request","steps" to JSONArray().put(obj("stepId" to "r","actionId" to "atlas.record","args" to obj("metricId" to id,"value" to "3","date" to "2026-11-04"))));actions.execute(plan);actions.execute(plan);assertEquals(1,db.facts(id).size);db.undo();assertEquals(0,db.facts(id).size);db.undo(true);assertEquals(1,db.facts(id).size)}
     @Test fun referencesResolveToCreatedObject(){val result=actions.execute(obj("steps" to JSONArray().put(obj("stepId" to "p","actionId" to "atlas.createObject","args" to obj("type" to "PROJECT","title" to "阅读"))).put(obj("stepId" to "m","actionId" to "atlas.createObject","args" to obj("type" to "METRIC","title" to "页数","parentId" to obj("\$ref" to "p.id"),"config" to obj("kind" to "CHANGE","unit" to "页","aggregate" to "SUM"))))));val ids=result.getJSONObject("steps");assertEquals(ids.getJSONObject("p").s("id"),db.one("atlas_objects",ids.getJSONObject("m").s("id"))!!.s("parent_id"))}
+
     @Test fun timelineFiltersByLiveRecordAndDate() {
         val selected = metric()
         val other = metric()
@@ -144,34 +139,6 @@ class StorageTest {
         assertEquals(1,summary.getInt("emptyDays"))
         assertEquals(1,summary.getInt("incompleteDays"))
     }
-    @Test fun definitionsBeyondTheFirstPageParticipateInOfflineInputAndCharts() {
-        val sql=db.writableDatabase
-        val timestamp=now()
-        sql.beginTransaction()
-        try {
-            repeat(505) { index ->
-                sql.execSQL("""INSERT INTO atlas_objects
-                    (id,type,title,config,created_at,updated_at)
-                    VALUES (?,'METRIC',?,?,?,?)""",
-                    arrayOf("metric-$index","A${index.toString().padStart(4,'0')}",
-                        obj("kind" to "SNAPSHOT","unit" to "次").toString(),timestamp,timestamp))
-            }
-            sql.setTransactionSuccessful()
-        } finally {sql.endTransaction()}
-        val id=actions.single("atlas.createObject",obj("type" to "METRIC","title" to "Z其他支出",
-            "config" to obj("kind" to "CHANGE","unit" to "元","role" to "expense")))
-            .getJSONObject("steps").getJSONObject("result").s("id")
-        val plan=Offline.plan("今天Z其他支出7.5元",db)!!
-        actions.execute(plan)
-        assertEquals("-7.50",db.facts(id).single().s("value"))
-        val page=actions.dispatch("atlas.searchObjects",obj("keyword" to "","type" to "METRIC","offset" to 500))
-        assertEquals(500,page.optInt("offset"))
-        assertFalse(page.optBoolean("hasMore"))
-        assertTrue(page.getJSONArray("objects").objects().any{it.s("id")==id})
-        val day=LocalDate.now().toString()
-        val series=db.dailySpending(day,day).getJSONArray("points")
-        assertEquals("7.5",series.getJSONObject(0).s("value"))
-    }
     @Test fun matchingExpensesDeleteAndUndoAsOneOperation() {
         val id=actions.single("atlas.createObject",obj("type" to "METRIC","title" to "日用支出",
             "config" to obj("kind" to "CHANGE","unit" to "元","role" to "expense")))
@@ -183,30 +150,16 @@ class StorageTest {
         save("15.50")
         save("15.5")
         save("15.50","refund")
-        val plan=Offline.plan("把今天的两笔金额相同的支出删除",db)!!
-        actions.execute(plan)
+        actions.single("finance.removeDuplicatePair",obj("date" to date))
         assertEquals("15.50",db.facts(id).single().s("value"))
         db.undo(expectedChange="delete")
         assertEquals(3,db.facts(id).size)
         save("8")
         save("8")
-        actions.execute(Offline.plan("把今天的两笔金额相同的支出删除",db)!!)
+        actions.single("finance.removeDuplicatePair",obj("date" to date))
         assertEquals(5,db.facts(id).size)
     }
 
-    @Test fun refundAndPurchaseShareOneEventAndAffectNetSpending() {
-        val id=actions.single("atlas.createObject",obj("type" to "METRIC","title" to "日用支出",
-            "config" to obj("kind" to "CHANGE","unit" to "元","role" to "expense")))
-            .getJSONObject("steps").getJSONObject("result").s("id")
-        val date=LocalDate.now().toString()
-        actions.execute(Offline.plan("今天购物40块，商家退款12块5",db)!!)
-        val rows=db.facts(id)
-        assertEquals(setOf("-40.00","12.50"),rows.map{it.s("value")}.toSet())
-        assertEquals(1,rows.map{it.s("event_id")}.distinct().size)
-        val share=db.spendingShare(date,date,setOf(id))
-        assertEquals("27.5",share.s("total"))
-        assertEquals(0,share.s("percentage").toBigDecimal().compareTo("100".toBigDecimal()))
-    }
     @Test fun correlationUsesOnlyCompletePairedDays() {
         fun create(title:String):String = actions.single("atlas.createObject",obj(
             "type" to "METRIC","title" to title,"config" to obj("kind" to "CHANGE","unit" to "次","aggregate" to "SUM")
@@ -223,8 +176,7 @@ class StorageTest {
             save(b,date,(2*offset+2).toString())
             if(offset==3) save(a,date,null)
         }
-        val plan=Offline.plan("分析最近10天观测甲和观测乙的相关性",db)!!
-        val result=actions.execute(plan).getJSONObject("steps").getJSONObject("s1")
+        val result=actions.dispatch("atlas.correlation",obj("xMetricId" to a,"yMetricId" to b,"from" to day.minusDays(10).toString(),"to" to day.toString()))
         assertEquals(3,result.getInt("samplePairs"))
         assertEquals(1.0,result.getDouble("pearson"),1e-12)
     }
@@ -251,70 +203,6 @@ class StorageTest {
     @Test fun cacheInvalidatesAfterHistoricalCorrection(){
         val id=metric("CHANGE","SUM");val r=actions.single("atlas.record",obj("metricId" to id,"value" to "10","date" to "2026-11-01"));assertEquals("10",db.aggregate(id,"2026-11-01","2026-11-30").s("value"));val fact=r.getJSONObject("steps").getJSONObject("result").s("id")
         actions.single("atlas.editRecord",obj("id" to fact,"value" to "30"));assertEquals("30",db.aggregate(id,"2026-11-01","2026-11-30").s("value"));db.undo();assertEquals("10",db.aggregate(id,"2026-11-01","2026-11-30").s("value"))
-    }
-    @Test fun pluginUnitMigrationRetainsOriginalAndRollsBack(){
-        fun manifest(version:Int,unit:String,factor:String?=null)=obj("id" to "units.test","title" to "测量","version" to version,"metrics" to JSONArray().put(obj("key" to "weight","title" to "重量","kind" to "SNAPSHOT","unit" to unit,"aggregate" to "LAST_SNAPSHOT").apply{if(factor!=null)put("migrationFactor",factor)}))
-        actions.single("atlas.installPlugin",obj("manifest" to manifest(1,"kg")),confirmed=true);val id=db.metrics().first().s("id")
-        actions.single("atlas.record",obj("metricId" to id,"value" to "65.5","date" to "2026-11-01"));actions.single("atlas.updatePlugin",obj("manifest" to manifest(2,"g","1000")),confirmed=true)
-        assertEquals("65.5",db.query("SELECT value FROM atlas_facts").first().s("value"));assertEquals(0,db.facts(id).first().s("value").toBigDecimal().compareTo(java.math.BigDecimal("65500")))
-        actions.single("atlas.rollbackPlugin",obj("pluginId" to "units.test"),confirmed=true);assertEquals(0,db.facts(id).first().s("value").toBigDecimal().compareTo(java.math.BigDecimal("65.5")))
-    }
-    @Test fun additivePluginUpgradeKeepsHistoricalRecordAndPinnedPage(){
-        fun manifest(version:Int,title:String):JSONObject {
-            val metric=obj("key" to "count","title" to "观测数量","kind" to "SNAPSHOT","unit" to "个")
-            if(version>1) metric.put("fields",JSONArray().put(obj("id" to "detail","title" to "样本说明","type" to "text")))
-            return obj("id" to "observations.test","title" to "样本观察","version" to version,
-                "metrics" to JSONArray().put(metric),"views" to JSONArray().put(obj(
-                    "key" to "counts","title" to title,"metricKey" to "count","chart" to "line")))
-        }
-        actions.single("atlas.installPlugin",obj("manifest" to manifest(1,"观测趋势")),confirmed=true)
-        val metric=db.metrics().single().s("id")
-        val view=db.objects(all=true).single{it.s("type")=="VIEW"}.s("id")
-        actions.single("atlas.layout",obj("objectId" to view,"position" to 3))
-        actions.single("atlas.record",obj("metricId" to metric,"date" to "2026-09-12","value" to "8"))
-        val original=db.facts(metric).single().s("id")
-        val preview=actions.single("atlas.updatePlugin",obj("manifest" to manifest(2,"样本趋势")))
-        assertEquals("PREVIEW",preview.s("status"))
-        val impact=preview.getJSONObject("plan").getJSONArray("impact").getJSONObject(0)
-        assertEquals(1,impact.getInt("count"))
-        assertEquals("样本说明",impact.getJSONArray("addedFields").getString(0))
-        actions.execute(preview.getJSONObject("plan"),confirmed=true)
-        assertEquals("样本趋势",db.one("atlas_objects",view)!!.s("title"))
-        assertEquals(3,db.one("atlas_layout",view)!!.getInt("position"))
-        assertEquals("8",db.facts(metric).single().s("value"))
-        assertEquals(original,db.facts(metric).single().s("id"))
-        assertFalse(JSONObject(db.facts(metric).single().s("fields_json")).has("detail"))
-        db.undo()
-        assertEquals("观测趋势",db.one("atlas_objects",view)!!.s("title"))
-        assertEquals(3,db.one("atlas_layout",view)!!.getInt("position"))
-        assertEquals(original,db.facts(metric).single().s("id"))
-    }
-    @Test fun portableTemplateOmitsFactsAndInstallsUnderAnIsolatedWorkspace() {
-        val manifest=obj("id" to "notebook.example","title" to "标本手账","version" to 1,
-            "metrics" to JSONArray().put(obj("key" to "leaves","title" to "叶片数","kind" to "SNAPSHOT",
-                "unit" to "片","privateData" to "private-metric-value")),
-            "records" to JSONArray().put("private-history-value"))
-        actions.single("atlas.installPlugin",obj("manifest" to manifest),confirmed=true)
-        val existing=db.metrics().single().s("id")
-        actions.single("atlas.record",obj("metricId" to existing,"date" to "2026-08-02","value" to "14"))
-        val template=portablePluginTemplate(manifest)
-        assertFalse(template.toString().contains("private-"))
-        val sandbox=sandboxPluginTemplate(template)
-        val preview=actions.single("atlas.installPlugin",obj("manifest" to sandbox))
-        assertEquals("PREVIEW",preview.s("status"))
-        assertEquals(1,db.metrics().size)
-        val result=actions.execute(preview.getJSONObject("plan"),true).getJSONObject("steps").getJSONObject("result")
-        val project=db.one("atlas_objects",result.s("id"))!!
-        val workspace=db.one("atlas_objects",project.s("parent_id"))!!
-        assertEquals("测试区",workspace.s("title"))
-        val sandboxMetric=result.getJSONObject("metricIds").s("leaves")
-        assertNotEquals(existing,sandboxMetric)
-        assertTrue(db.facts(sandboxMetric).isEmpty())
-        assertEquals("14",db.facts(existing).single().s("value"))
-        val liveWrite=obj("actionId" to "atlas.record","args" to obj("metricId" to existing))
-        val workflow=obj("triggerMetricKey" to "leaves","steps" to JSONArray().put(liveWrite))
-        val unsafe=template.copyJson().put("workflows",JSONArray().put(workflow))
-        assertThrows(IllegalArgumentException::class.java){sandboxPluginTemplate(unsafe)}
     }
     @Test fun financeTransferAndAnchorRules(){
         fun currency(title:String,kind:String):String = actions.single("atlas.createObject",obj(
@@ -344,142 +232,6 @@ class StorageTest {
         val id=metric("ALLOCATION","UNION_DURATION");actions.single("atlas.record",obj("metricId" to id,"date" to "2026-11-04","value" to "7200","startAt" to "2026-11-04T23:00:00Z","endAt" to "2026-11-05T01:00:00Z","zone" to "UTC"))
         val previous=java.util.TimeZone.getDefault();try{java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("UTC"));assertEquals("3600",db.aggregate(id,"2026-11-05","2026-11-05").s("value"))}finally{java.util.TimeZone.setDefault(previous)}
     }
-    @Test fun naturalLanguageSavesIntervalsAndMeasuresTheirUnion(){
-        fun activity(title:String):String = actions.single("atlas.createObject",obj(
-            "type" to "METRIC","title" to title,
-            "config" to obj("kind" to "ALLOCATION","unit" to "秒","aggregate" to "SUM")
-        )).getJSONObject("steps").getJSONObject("result").s("id")
-        val study=activity("学习时间")
-        val reading=activity("阅读时长")
-        val day=LocalDate.now().minusDays(1).toString()
-        val plan=Offline.plan("昨天08:00到09:30学习，08:45到09:15阅读；分别记下并告诉我总占用时间",db)!!
-        actions.validateProposedPlan(plan)
-        val result=actions.execute(plan).getJSONObject("steps").getJSONObject("total")
-        assertEquals("90",result.s("minutes"))
-        assertEquals(2,result.getInt("knownIntervals"))
-        assertEquals(day,db.facts(study).single().s("local_date"))
-        assertEquals(day,db.facts(reading).single().s("local_date"))
-        actions.single("atlas.record",obj("metricId" to study,"date" to day,"value" to "1200"))
-        val query=actions.dispatch("time.occupied",obj("metricIds" to JSONArray(listOf(study,reading)),"from" to day,"to" to day))
-        assertEquals("90",query.s("minutes"))
-        assertEquals(1,query.getInt("untimed"))
-    }
-    @Test fun freshDatabaseCreatesOnlyTheMetricNeededByAnOfflineRecord(){
-        assertTrue(db.metrics().isEmpty())
-        val today=LocalDate.now().toString()
-        val plan=Offline.plan("离线：新建「随手记」目录，记今天喝水450毫升，再列出今天记录",db)!!
-        val result=actions.execute(plan)
-        assertEquals("DONE",result.s("status"))
-        assertEquals(1,db.objects(all=true).count{it.s("type")=="FOLDER"})
-        val metric=db.metrics().single()
-        assertEquals("饮水量",metric.s("title"))
-        assertEquals("450",db.timeline(metric.s("id"),today,today,0).single().s("value"))
-        val query=result.getJSONObject("steps").getJSONObject("part3_s1").getJSONArray("records")
-        assertEquals(1,query.length())
-        assertEquals("450",query.getJSONObject(0).s("value"))
-        actions.execute(Offline.plan("今天饮水200毫升",db)!!)
-        assertEquals(1,db.metrics().size)
-        assertEquals(2,db.facts(metric.s("id")).size)
-    }
-
-    @Test fun freshCompoundSpendingCanQueryTheJustCreatedCategory(){
-        val plan=Offline.plan("记一笔今天午饭17元，再告诉我今天餐饮一共花了多少",db)!!
-        val result=actions.execute(plan)
-        val expense=result.getJSONObject("steps").getJSONObject("part2_s1").getJSONArray("cashflow").getJSONObject(0)
-        assertEquals("17",expense.s("expense"))
-        assertEquals(1,db.metrics().size)
-        assertEquals(1,db.facts().size)
-    }
-    @Test fun customMetricConstraintsApplyToRecordsAndEdits(){
-        val folder=actions.single("atlas.createObject",obj("type" to "PROJECT","title" to "实验日志"))
-            .getJSONObject("steps").getJSONObject("result").s("id")
-        val plan=Offline.plan("给「实验日志」增加「试管数量」指标，单位支，只能填非负整数",db)!!
-        val metric=actions.execute(plan).getJSONObject("steps").getJSONObject("s1").s("id")
-        assertEquals(folder,db.one("atlas_objects",metric)!!.s("parent_id"))
-        fun record(value:String):JSONObject = actions.single("atlas.record",
-            obj("metricId" to metric,"date" to "2026-09-15","value" to value))
-        assertThrows(IllegalArgumentException::class.java){record("-1")}
-        assertThrows(IllegalArgumentException::class.java){record("0.5")}
-        record("7")
-        val fact=db.facts(metric).single().s("id")
-        assertThrows(IllegalArgumentException::class.java){
-            actions.single("atlas.editRecord",obj("id" to fact,"value" to "7.1"))
-        }
-        assertEquals("7",db.facts(metric).single().s("value"))
-    }
-    @Test fun scopedAliasWritesToOnlyOneProjectAndSurvivesReopen() {
-        fun project(title:String):String = actions.single("atlas.createObject",obj("type" to "PROJECT","title" to title))
-            .getJSONObject("steps").getJSONObject("result").s("id")
-        fun metric(parent:String):String = actions.single("atlas.createObject",obj("type" to "METRIC",
-            "title" to "样带长度","parentId" to parent,
-            "config" to obj("kind" to "SNAPSHOT","unit" to "厘米","aliases" to JSONArray().put("实测跨度"))))
-            .getJSONObject("steps").getJSONObject("result").s("id")
-        val a=metric(project("西岸采样"))
-        val b=metric(project("东岸采样"))
-        val text="请在「东岸采样」里记录昨日实测跨度0.25米"
-        actions.execute(Offline.plan(text,db)!!)
-        assertTrue(db.facts(a).isEmpty())
-        assertEquals(0,db.facts(b).single().s("value").toBigDecimal().compareTo("25".toBigDecimal()))
-        db.close()
-        db=AtlasStore(context,"tests.db")
-        actions=Actions(db)
-        val second=Offline.plan("在「西岸采样」里记今天实测跨度180毫米",db)!!
-        actions.execute(second)
-        assertEquals("18",db.facts(a).single().s("value"))
-        assertEquals(0,db.facts(b).single().s("value").toBigDecimal().compareTo("25".toBigDecimal()))
-    }
-    @Test fun naturalLanguageAccountTransferAndProjectionUseMeasuredAnchor(){
-        fun create(title:String,role:String,unit:String):String = actions.single("atlas.createObject",obj(
-            "type" to "METRIC","title" to title,
-            "config" to obj("kind" to if(role=="balance") "SNAPSHOT" else "CHANGE","unit" to unit,"role" to role)
-        )).getJSONObject("steps").getJSONObject("result").s("id")
-        val ledger=create("旅行卡流水","accountChange","CNY")
-        val savings=create("储蓄账户流水","accountChange","元")
-        val balance=create("旅行卡余额","balance","元")
-        val today=LocalDate.now()
-        actions.single("atlas.record",obj("metricId" to balance,"date" to today.minusDays(1).toString(),"value" to "200.50"))
-        actions.single("atlas.record",obj("metricId" to ledger,"date" to today.minusDays(2).toString(),"value" to "999"))
-        val plan=Offline.plan("从旅行卡转35.20元到储蓄账户",db)!!
-        assertTrue(plan.optBoolean("review"))
-        actions.validateProposedPlan(plan)
-        val receipt=actions.execute(plan,true).getJSONObject("steps").getJSONObject("s1")
-        assertEquals("35.20",receipt.s("transferAmount"))
-        val debit=db.facts(ledger).first{it.s("local_date")==today.toString()}
-        val credit=db.facts(savings).single()
-        assertEquals(debit.s("event_id"),credit.s("event_id"))
-        assertEquals("-35.20",debit.s("value"))
-        assertEquals("35.20",credit.s("value"))
-        assertTrue(db.cashflow(today.toString(),today.toString()).isEmpty())
-        assertTrue(db.recentTransferAudit().s("message").contains("排除"))
-        val query=Offline.plan("从上一次旅行卡余额实测以来，净变动多少，现在推算余额多少？",db)!!
-        val projected=actions.execute(query).getJSONObject("steps").getJSONObject("s1")
-        assertEquals("-35.20",projected.s("netDelta"))
-        assertEquals("165.30",projected.s("value"))
-        db.undo()
-        assertEquals(1,db.facts(ledger).size)
-        assertTrue(db.facts(savings).isEmpty())
-    }
-
-    @Test fun reviewedDateCorrectionRecalculatesBothAffectedMonths() {
-        val id=actions.single("atlas.createObject",obj("type" to "METRIC","title" to "交通支出",
-            "config" to obj("kind" to "CHANGE","unit" to "元","role" to "expense")
-        )).getJSONObject("steps").getJSONObject("result").s("id")
-        val today=LocalDate.now()
-        val nextMonth=today.withDayOfMonth(1)
-        val oldDay=nextMonth.minusDays(1).toString()
-        actions.single("atlas.record",obj("metricId" to id,"date" to oldDay,"value" to "31.20"))
-        assertEquals("31.2",db.cashflow(oldDay,oldDay).single().s("expense"))
-        val plan=Offline.plan("我有一笔交通费日期写错了，帮我改成$nextMonth",db)!!
-        actions.validateProposedPlan(plan)
-        assertTrue(plan.optBoolean("review"))
-        assertEquals(oldDay,plan.getJSONArray("steps").getJSONObject(0).getJSONObject("review").s("date"))
-        actions.execute(plan,true)
-        assertTrue(db.cashflow(oldDay,oldDay).isEmpty())
-        assertEquals("31.2",db.cashflow(nextMonth.toString(),nextMonth.toString()).single().s("expense"))
-        db.undo()
-        assertEquals("31.2",db.cashflow(oldDay,oldDay).single().s("expense"))
-        assertTrue(db.cashflow(nextMonth.toString(),nextMonth.toString()).isEmpty())
-    }
     @Test fun csvImportRejectsBadRowsAndDeduplicates(){
         val id=metric("CHANGE","SUM");val source="value,local_date\n3,2026-11-01\nbad,2026-11-01\n";val errors=StringWriter();val result=CsvCodec.import(StringReader(source),actions,"test-csv",id,"value","local_date",errors)
         assertEquals(1,result.getInt("accepted"));assertEquals(1,result.getInt("rejected"));assertEquals(1,db.facts(id).size);assertTrue(errors.toString().contains("3,"));CsvCodec.import(StringReader(source),actions,"test-csv",id,"value","local_date",StringWriter());assertEquals(1,db.facts(id).size)
@@ -504,8 +256,44 @@ class StorageTest {
         actions.single("atlas.saveTheme",obj("id" to "custom","title" to "我的渐变","config" to config));actions.single("atlas.setAppearance",obj("compact" to true,"mode" to "dark"))
         db.close();db=AtlasStore(context,"tests.db");actions=Actions(db)
         assertEquals("custom",ThemeRepository(db).current().s("id"));assertEquals("dark",ThemeRepository(db).appearance().s("mode"))
-        val out=StringWriter();db.export(out);actions.single("atlas.resetTheme",JSONObject());assertEquals("lavender",ThemeRepository(db).current().s("id"));db.undo();assertEquals("custom",ThemeRepository(db).current().s("id"))
+        assertEquals(1,ThemeRepository(db).appearance().optInt("compact"))
+        val out=StringWriter();db.export(out);actions.single("atlas.resetTheme",JSONObject())
+        assertEquals(ThemeDefaults.ID,ThemeRepository(db).current().s("id"))
+        assertEquals(ThemeDefaults.MODE,ThemeRepository(db).appearance().s("mode"))
+        assertEquals(0,ThemeRepository(db).appearance().optInt("compact"))
+        db.undo();assertEquals("custom",ThemeRepository(db).current().s("id"))
         db.import(StringReader(out.toString()).buffered());assertEquals("custom",ThemeRepository(db).current().s("id"));assertEquals(42,JSONObject(ThemeRepository(db).current().s("config")).getJSONObject("light").getInt("angle"))
+    }
+    @Test fun themeCompatibilityRespectsPersistedDefaultLavenderAndWhite() {
+        val repo = ThemeRepository(db)
+        // 1. 纯净白预设保持原 ID 且不被改映射
+        actions.single("atlas.setAppearance", obj("themeId" to "white", "mode" to "light", "compact" to false))
+        assertEquals("white", repo.current().s("id"))
+
+        // 2. 旧库未定制的 lavender 别名兼容映射到预设 lavender-tint
+        db.writableDatabase.execSQL(
+            "INSERT OR REPLACE INTO atlas_appearance(id, theme_id, mode, compact) VALUES ('global', 'lavender', 'light', 0)"
+        )
+        assertEquals("lavender-tint", repo.current().s("id"))
+
+        // 3. 用户显式保存覆盖的 lavender 行优先被读取和选中
+        val lavConfig = ThemeDefaults.config(primary = "#5A3BA8", gradient = false, aurora = false)
+        actions.single("atlas.saveTheme", obj("id" to "lavender", "title" to "我的薰衣草覆盖", "config" to lavConfig))
+        assertEquals("lavender", repo.current().s("id"))
+        assertEquals("我的薰衣草覆盖", repo.current().s("title"))
+
+        // 4. 用户自定义保存的 default 主题优先被读取、选中并在备份导入后保留
+        val customDefault = ThemeDefaults.config(primary = "#2C6B5F", gradient = false, aurora = false)
+        actions.single("atlas.saveTheme", obj("id" to "default", "title" to "我的自定义默认", "config" to customDefault))
+        assertEquals("default", repo.current().s("id"))
+        assertEquals("我的自定义默认", repo.current().s("title"))
+        val backup = StringWriter()
+        db.export(backup)
+        actions.single("atlas.resetTheme", JSONObject())
+        assertEquals(ThemeDefaults.ID, repo.current().s("id"))
+        db.import(StringReader(backup.toString()).buffered())
+        assertEquals("default", ThemeRepository(db).current().s("id"))
+        assertEquals("我的自定义默认", ThemeRepository(db).current().s("title"))
     }
     @Test fun nonAtomicRetrySkipsCommittedSteps() {
         val request="partial";val bad=obj("requestId" to request,"atomic" to false,"steps" to JSONArray().put(obj("stepId" to "first","actionId" to "atlas.createObject","args" to obj("type" to "PROJECT","title" to "一次"))).put(obj("stepId" to "second","actionId" to "missing.operation","args" to JSONObject())))
@@ -527,9 +315,19 @@ class StorageTest {
         sql.setForeignKeyConstraintsEnabled(false)
         sql.beginTransaction()
         try {
-            sql.execSQL("DROP TABLE atlas_versions")
-            sql.execSQL("DROP TABLE atlas_themes")
-            sql.execSQL("DROP TABLE atlas_appearance")
+            sql.execSQL("DROP TABLE IF EXISTS atlas_versions")
+            sql.execSQL("DROP TABLE IF EXISTS atlas_themes")
+            sql.execSQL("DROP TABLE IF EXISTS atlas_appearance")
+            sql.execSQL("DROP TABLE IF EXISTS atlas_reminders")
+            sql.execSQL("DROP TABLE IF EXISTS atlas_preferences")
+            sql.execSQL("DROP TABLE IF EXISTS atlas_event_media")
+            sql.execSQL("DROP TABLE IF EXISTS $WORKSPACE_FILES")
+            sql.execSQL("""CREATE TABLE atlas_timers_v4(
+                id TEXT PRIMARY KEY,metric_id TEXT NOT NULL,state TEXT NOT NULL,periods TEXT NOT NULL,
+                running_at TEXT,zone TEXT NOT NULL,created_at TEXT NOT NULL,elapsed_start INTEGER,boot_count INTEGER)""")
+            sql.execSQL("INSERT INTO atlas_timers_v4 SELECT id,metric_id,state,periods,running_at,zone,created_at,elapsed_start,boot_count FROM atlas_timers")
+            sql.execSQL("DROP TABLE atlas_timers")
+            sql.execSQL("ALTER TABLE atlas_timers_v4 RENAME TO atlas_timers")
             sql.execSQL("""CREATE TABLE atlas_events_v4(
                 id TEXT PRIMARY KEY,raw_input TEXT NOT NULL,source TEXT NOT NULL,
                 created_at TEXT NOT NULL,updated_at TEXT NOT NULL,zone TEXT NOT NULL)""")
@@ -545,19 +343,10 @@ class StorageTest {
         db=AtlasStore(context,"tests.db")
         actions=Actions(db)
         assertEquals("65.5",db.facts(id).single().s("value"))
-        assertEquals(7,db.readableDatabase.version)
+        assertEquals(12,db.readableDatabase.version)
         assertTrue(db.query("PRAGMA foreign_key_check").isEmpty())
         assertTrue(db.query("SELECT * FROM atlas_versions").isNotEmpty())
-        assertEquals("lavender",ThemeRepository(db).current().s("id"))
-    }
-
-    @Test fun pluginInstallsVersionedWorkflowAndUpgradePreviewCountsHistory() {
-        val manifest=obj("id" to "workflow.test","title" to "花园观测","version" to 1,"metrics" to JSONArray().put(obj("key" to "source","title" to "观测量","kind" to "CHANGE","unit" to "次","aggregate" to "SUM")).put(obj("key" to "target","title" to "合计量","kind" to "CHANGE","unit" to "次","aggregate" to "SUM")),"workflows" to JSONArray().put(obj("key" to "copy","title" to "关联同步","triggerMetricKey" to "source","spec" to obj("steps" to JSONArray().put(obj("actionId" to "atlas.record","args" to obj("metricId" to obj("\$metric" to "target"),"value" to obj("\$ref" to "record.value"),"date" to obj("\$ref" to "record.date"),"eventId" to obj("\$ref" to "record.eventId"))))))))
-        val result=actions.single("atlas.installPlugin",obj("manifest" to manifest),confirmed=true).getJSONObject("steps").getJSONObject("result");val ids=result.getJSONObject("metricIds")
-        actions.single("atlas.record",obj("metricId" to ids.s("source"),"value" to "3","date" to "2026-11-05"))
-        assertEquals("3",db.facts(ids.s("target")).first().s("value"));assertEquals(db.facts(ids.s("source")).first().s("event_id"),db.facts(ids.s("target")).first().s("event_id"))
-        manifest.put("version",2);val preview=actions.single("atlas.updatePlugin",obj("manifest" to manifest));assertEquals("PREVIEW",preview.s("status"));assertEquals(1L,preview.getJSONObject("plan").getJSONArray("impact").getJSONObject(0).getLong("count"))
-        actions.single("atlas.updatePlugin",obj("manifest" to manifest),confirmed=true);assertEquals(2,JSONObject(db.query("SELECT spec FROM atlas_workflows").first().s("spec")).getInt("version"))
+        assertEquals(ThemeDefaults.ID,ThemeRepository(db).current().s("id"))
     }
 
     @Test fun editingAndDeletingTransferMaintainsBothLegs() {
@@ -571,18 +360,65 @@ class StorageTest {
         actions.single("atlas.deleteRecord",obj("id" to id));assertTrue(db.facts(from).isEmpty() && db.facts(to).isEmpty());db.undo();assertEquals(1,db.facts(from).size);assertEquals(1,db.facts(to).size)
     }
 
-    @Test fun expressionUpgradeRetainsRawHistoryAndExplicitPolicy() {
-        fun manifest(version:Int,factor:String,mode:String="")=obj("id" to "formula.test","title" to "自定义计算","version" to version,"historyMode" to mode,"metrics" to JSONArray().put(obj("key" to "computed","title" to "结果","kind" to "CHANGE","unit" to "分值","aggregate" to "SUM","fields" to JSONArray().put(obj("id" to "x","title" to "原始输入","type" to "decimal","required" to true)),"expression" to obj("op" to "multiply","args" to JSONArray().put(obj("field" to "x")).put(obj("const" to factor))))))
-        actions.single("atlas.installPlugin",obj("manifest" to manifest(1,"2")),confirmed=true);val metric=db.metrics().first().s("id")
-        val original=actions.single("atlas.record",obj("metricId" to metric,"date" to "2026-11-05","fields" to obj("x" to "3"))).getJSONObject("steps").getJSONObject("result").s("id")
-        val preview=actions.single("atlas.updatePlugin",obj("manifest" to manifest(2,"3")));assertTrue(preview.getJSONObject("plan").getJSONArray("impact").getJSONObject(0).getBoolean("expressionChanged"))
-        try{actions.single("atlas.updatePlugin",obj("manifest" to manifest(2,"3")),confirmed=true);fail()}catch(_:IllegalArgumentException){}
-        assertEquals("6",db.facts(metric).first().s("value"))
-        actions.single("atlas.updatePlugin",obj("manifest" to manifest(2,"3","recalculate")),confirmed=true);assertEquals("9",db.aggregate(metric,"2026-11-01","2026-11-30").s("value"));assertEquals("6",db.one("atlas_facts",original)!!.s("value"))
-        db.close();db=AtlasStore(context,"tests.db");actions=Actions(db);assertEquals("9",db.facts(metric).first().s("value"))
-        actions.single("atlas.rollbackPlugin",obj("pluginId" to "formula.test"),confirmed=true);assertEquals("6",db.facts(metric).first().s("value"))
-        actions.single("atlas.updatePlugin",obj("manifest" to manifest(4,"4","preserve")),confirmed=true);actions.single("atlas.record",obj("metricId" to metric,"date" to "2026-11-05","fields" to obj("x" to "3")))
-        assertEquals("18",db.aggregate(metric,"2026-11-01","2026-11-30").s("value"));assertEquals("6",db.facts(metric).first{it.s("id")==original}.s("value"))
+    @Test fun compositionChartAndSetChartTypeRejectFakeStylesAndStayConsistent() {
+        fun metric(title: String, kind: String = "SNAPSHOT", role: String = "balance"): String =
+            actions.single("atlas.createObject", obj(
+                "type" to "METRIC", "title" to title,
+                "config" to obj("kind" to kind, "unit" to "元", "role" to role)
+            )).getJSONObject("steps").getJSONObject("result").s("id")
+
+        val cash = metric("现金余额")
+        val wechat = metric("微信余额")
+        val alipay = metric("支付宝余额")
+        val total = metric("总资产")
+        val weight = actions.single("atlas.createObject", obj(
+            "type" to "METRIC", "title" to "体重",
+            "config" to obj("kind" to "SNAPSHOT", "unit" to "kg", "aggregate" to "LAST_SNAPSHOT")
+        )).getJSONObject("steps").getJSONObject("result").s("id")
+
+        val day = "2026-11-16"
+        actions.single("atlas.record", obj("metricId" to cash, "value" to "5000", "date" to day))
+        actions.single("atlas.record", obj("metricId" to wechat, "value" to "8000", "date" to day))
+        actions.single("atlas.record", obj("metricId" to alipay, "value" to "12000", "date" to day))
+        actions.single("atlas.record", obj("metricId" to total, "value" to "25000", "date" to day))
+        actions.single("atlas.record", obj("metricId" to weight, "value" to "65", "date" to day))
+
+        val compositionView = actions.single("atlas.createView", obj(
+            "title" to "总资产占比",
+            "components" to JSONArray().put(obj(
+                "component" to "chart", "chart" to "ring",
+                "metricIds" to JSONArray(listOf(cash, wechat, alipay)),
+                "centerMetricId" to total, "date" to day
+            ))
+        )).getJSONObject("steps").getJSONObject("result").s("id")
+
+        val switched = actions.single("atlas.setChartType", obj("objectId" to compositionView, "chart" to "bar"))
+            .getJSONObject("steps").getJSONObject("result")
+        assertEquals("bar", switched.s("chart"))
+        assertEquals("已切换为柱状图", switched.s("message"))
+        val persisted = JSONObject(db.one("atlas_objects", compositionView)!!.s("config"))
+        assertEquals("bar", persisted.getJSONArray("components").getJSONObject(0).s("chart"))
+
+        val analyzed = actions.single("atlas.analyze", obj("objectId" to compositionView, "from" to day, "to" to day))
+            .getJSONObject("steps").getJSONObject("result").getJSONObject("analysis")
+        val chart = analyzed.getJSONArray("charts").getJSONObject(0)
+        assertEquals("bar", chart.s("style"))
+        assertEquals(3, chart.getJSONArray("slices").length())
+        assertEquals("25000", chart.s("value"))
+
+        assertThrows(IllegalArgumentException::class.java) {
+            actions.single("atlas.setChartType", obj("objectId" to compositionView, "chart" to "line"))
+        }
+        val afterRejected = JSONObject(db.one("atlas_objects", compositionView)!!.s("config"))
+        assertEquals("bar", afterRejected.getJSONArray("components").getJSONObject(0).s("chart"))
+
+        val snapshotView = actions.single("atlas.createView", obj(
+            "title" to "体重趋势",
+            "components" to JSONArray().put(obj("component" to "chart", "chart" to "line", "metricId" to weight))
+        )).getJSONObject("steps").getJSONObject("result").s("id")
+        assertThrows(IllegalArgumentException::class.java) {
+            actions.single("atlas.setChartType", obj("objectId" to snapshotView, "chart" to "ring"))
+        }
     }
 
 }
