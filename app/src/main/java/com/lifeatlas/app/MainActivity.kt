@@ -137,23 +137,46 @@ class MainActivity:ComponentActivity() {
         val subject = incoming.getStringExtra(Intent.EXTRA_SUBJECT)?.trim().orEmpty()
         val extraText = incoming.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
         val combinedText = listOf(subject, extraText).filter(String::isNotBlank).distinct().joinToString("\n").ifBlank { null }
+        val mime = incoming.type.orEmpty().lowercase()
+        val mayCarryImages = mime.isBlank() || mime.startsWith("image/") || mime == "*/*"
+        val seenUris = linkedSetOf<String>()
         val imageUris = mutableListOf<Uri>()
-        if (action == Intent.ACTION_SEND && incoming.type?.startsWith("image/") == true) {
+        fun addUniqueUri(uri: Uri?) {
+            if (uri == null) return
+            val key = uri.toString().trim()
+            if (key.isNotBlank() && seenUris.add(key)) {
+                imageUris.add(uri)
+            }
+        }
+        if (action == Intent.ACTION_SEND && mayCarryImages) {
             val single = if (Build.VERSION.SDK_INT >= 33) {
                 incoming.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
             } else {
                 @Suppress("DEPRECATION")
                 incoming.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
             }
-            if (single != null) imageUris.add(single)
-        } else if (action == Intent.ACTION_SEND_MULTIPLE && incoming.type?.startsWith("image/") == true) {
+            addUniqueUri(single)
+        } else if (action == Intent.ACTION_SEND_MULTIPLE && mayCarryImages) {
             val list = if (Build.VERSION.SDK_INT >= 33) {
                 incoming.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
             } else {
                 @Suppress("DEPRECATION")
                 incoming.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
             }
-            if (!list.isNullOrEmpty()) imageUris.addAll(list)
+            list?.forEach(::addUniqueUri)
+        }
+        // 兼容微信与部分国产 ROM 将多图放在 clipData 中的情况（与 EXTRA_STREAM 合并去重）
+        if (mayCarryImages) {
+            val clip = incoming.clipData
+            if (clip != null) {
+                for (idx in 0 until clip.itemCount) {
+                    val u = clip.getItemAt(idx)?.uri ?: continue
+                    val uMime = runCatching { contentResolver.getType(u) }.getOrNull().orEmpty().lowercase()
+                    if (mime.startsWith("image/") || uMime.startsWith("image/") || uMime.isBlank()) {
+                        addUniqueUri(u)
+                    }
+                }
+            }
         }
         if (combinedText != null || imageUris.isNotEmpty()) {
             sharedPayload = SharedContentPayload(++shareToken, combinedText, imageUris.toList())
@@ -783,6 +806,10 @@ class MainActivity:ComponentActivity() {
                     withFrameNanos { }
                     withFrameNanos { }
                     scrollWorkspaceToBottom(animate = false)
+                    kotlinx.coroutines.delay(200L)
+                    if (page == "workspace" && wasWorkspaceAtBottom && !keyboard && !workspaceListState.isScrollInProgress) {
+                        scrollWorkspaceToBottom(animate = false)
+                    }
                 }
             }
         }
@@ -802,7 +829,11 @@ class MainActivity:ComponentActivity() {
                 workspaceListState.requestScrollToItem(promptIndex)
             } else if (!keyboard && wasWorkspaceAtBottom) {
                 scrollWorkspaceToBottom(animate = false)
-                kotlinx.coroutines.delay(120L)
+                kotlinx.coroutines.delay(140L)
+                if (page == "workspace" && wasWorkspaceAtBottom && !keyboard && !workspaceListState.isScrollInProgress) {
+                    scrollWorkspaceToBottom(animate = false)
+                }
+                kotlinx.coroutines.delay(220L)
                 if (page == "workspace" && wasWorkspaceAtBottom && !keyboard && !workspaceListState.isScrollInProgress) {
                     scrollWorkspaceToBottom(animate = false)
                 }
@@ -1128,38 +1159,18 @@ class MainActivity:ComponentActivity() {
                         val canQuickUndo = isLatestTurn && !state.busy && state.pending == null &&
                             hasMutations && state.canUndo && !state.status.startsWith("已撤销")
                         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    HomeRequestMessages(
-                                        request = turn.request,
-                                        onPreviewImage = { previewImage = it },
-                                        onCopyMessage = { vm.reportNotice("已复制到剪贴板") },
-                                        onEditResend = { rawText ->
-                                            vm.saveDraft(rawText)
-                                            scope.launch { focusComposer.requestFocus() }
-                                        },
-                                        onDeleteTurn = if (!state.busy) ({ vm.deleteTurn(turn.request.id) }) else null
-                                    )
-                                }
-                                val starColors = MaterialTheme.colorScheme
-                                IconButton(
-                                    onClick = { vm.toggleTurnStar(turn.request.id) },
-                                    modifier = Modifier.size(44.dp).testTag("turn-star-${turn.request.id}")
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        AtlasGlyph(
-                                            symbol = AtlasSymbol.Star,
-                                            tint = if (turn.starred) starColors.primary else starColors.onSurfaceVariant,
-                                            size = 19.dp,
-                                            contentDescription = if (turn.starred) "取消收藏这条对话" else "星标收藏这条对话",
-                                            accentFill = turn.starred
-                                        )
-                                        if (turn.starred) {
-                                            AtlasStarBurstCelebration(triggerKey = turn.request.id, size = 34.dp)
-                                        }
-                                    }
-                                }
-                            }
+                            HomeRequestMessages(
+                                request = turn.request,
+                                onPreviewImage = { previewImage = it },
+                                onCopyMessage = { vm.reportNotice("已复制到剪贴板") },
+                                onEditResend = { rawText ->
+                                    vm.saveDraft(rawText)
+                                    scope.launch { focusComposer.requestFocus() }
+                                },
+                                starred = turn.starred,
+                                onToggleStar = { vm.toggleTurnStar(turn.request.id) },
+                                onDeleteTurn = if (!state.busy) ({ vm.deleteTurn(turn.request.id) }) else null
+                            )
                             val hasNaturalAnswer = turn.result.s("answer").isNotBlank()
                             val isStoppedTurn = turn.message == "已停止"
                             val hasImageWarning = turn.message.contains("无法读取") || turn.message.contains("注：")
@@ -1196,13 +1207,38 @@ class MainActivity:ComponentActivity() {
                             }
                             val canRetryTurn = isLatestTurn && !state.busy && state.pending == null &&
                                 turn.request.input.isNotBlank() && turn.request.images.isEmpty() && turn.request.attachments.isEmpty()
-                            if (hasNaturalAnswer || savableInsight != null) {
+                            if (hasNaturalAnswer || savableInsight != null || turn.starred) {
                                 val barColors = MaterialTheme.colorScheme
                                 Row(
                                     Modifier.fillMaxWidth().padding(top = 2.dp),
                                     horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.End),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
+                                    TextButton(
+                                        onClick = { vm.toggleTurnStar(turn.request.id) },
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                        modifier = Modifier.heightIn(min = 32.dp).testTag("turn-star-${turn.request.id}"),
+                                        colors = ButtonDefaults.textButtonColors(
+                                            contentColor = if (turn.starred) barColors.primary else barColors.onSurfaceVariant
+                                        )
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            AtlasGlyph(
+                                                symbol = AtlasSymbol.Star,
+                                                tint = if (turn.starred) barColors.primary else barColors.onSurfaceVariant,
+                                                size = 13.dp,
+                                                accentFill = turn.starred
+                                            )
+                                            if (turn.starred) {
+                                                AtlasStarBurstCelebration(triggerKey = turn.request.id, size = 24.dp)
+                                            }
+                                        }
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            if (turn.starred) "已收藏" else "收藏",
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
                                     savableInsight?.let { (suggestedTitle, savableReq) ->
                                         SaveInsightTextAction(suggestedTitle = suggestedTitle) { finalTitle ->
                                             vm.saveLiveInsight(finalTitle, savableReq)

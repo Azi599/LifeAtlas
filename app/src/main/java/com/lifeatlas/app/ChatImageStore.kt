@@ -12,7 +12,14 @@ import java.io.InputStream
 import java.util.UUID
 
 object ChatThumbnailCache {
-    private val cache = android.util.LruCache<String, androidx.compose.ui.graphics.ImageBitmap>(96)
+    private const val MAX_CACHE_KB = 8 * 1024 // 上限 8 MB，防止多图与长图场景推高 GPU/内存峰值
+    private val cache = object : android.util.LruCache<String, androidx.compose.ui.graphics.ImageBitmap>(MAX_CACHE_KB) {
+        override fun sizeOf(key: String, value: androidx.compose.ui.graphics.ImageBitmap): Int {
+            // 按像素估算字节数（RGB_565 约 2B/px，保守按 3B/px 计，最小 1 KB）
+            val approxBytes = value.width.toLong() * value.height.toLong() * 3L
+            return (approxBytes / 1024L).toInt().coerceAtLeast(1)
+        }
+    }
     fun get(key: String): androidx.compose.ui.graphics.ImageBitmap? = cache.get(key)
     fun put(key: String, bitmap: androidx.compose.ui.graphics.ImageBitmap) { cache.put(key, bitmap) }
     fun clear() { cache.evictAll() }
@@ -182,65 +189,96 @@ object ChatImageStore {
             }
 
             val targetFile = File(dir, "img_${UUID.randomUUID().toString().take(12)}.jpg")
-            if (Build.VERSION.SDK_INT >= 28 && uri.scheme in setOf("content", "file")) {
-                val decoded = runCatching {
-                    val source = if (uri.scheme == "file") {
-                        ImageDecoder.createSource(File(uri.path.orEmpty()))
-                    } else {
-                        ImageDecoder.createSource(context.contentResolver, uri)
-                    }
-                    ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                        val (targetW, targetH) = calculateTargetDimensions(info.size.width, info.size.height)
-                        if (targetW > 0 && targetH > 0) {
-                            decoder.setTargetSize(targetW, targetH)
-                        }
-                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            // 先尝试安全将外部 content:// 流一次落盘到临时文件，避免部分 Android 14+ / Photo Picker URI
+            // 在多次 openInputStream（先测边界再解码）或并发访问时句柄失效导致第二张图读取失败。
+            val stagedTemp: File? = if (uri.scheme == "content") {
+                runCatching {
+                    val tmp = File(dir, "tmp_${UUID.randomUUID().toString().take(12)}.bin")
+                    val copied = openStream(context, uri)?.use { input ->
+                        FileOutputStream(tmp).use { output -> input.copyTo(output) }
+                    } ?: 0L
+                    if (copied > 0L && tmp.exists() && tmp.length() > 0L) tmp else {
+                        runCatching { tmp.delete() }
+                        null
                     }
                 }.getOrNull()
-                if (decoded != null) {
-                    FileOutputStream(targetFile).use { out ->
-                        decoded.compress(Bitmap.CompressFormat.JPEG, 82, out)
+            } else null
+
+            try {
+                val decodeUri = stagedTemp?.let { Uri.fromFile(it) } ?: uri
+                if (Build.VERSION.SDK_INT >= 28 && decodeUri.scheme in setOf("content", "file")) {
+                    val decoded = runCatching {
+                        val source = if (decodeUri.scheme == "file") {
+                            ImageDecoder.createSource(File(decodeUri.path.orEmpty()))
+                        } else {
+                            ImageDecoder.createSource(context.contentResolver, decodeUri)
+                        }
+                        ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                            val (targetW, targetH) = calculateTargetDimensions(info.size.width, info.size.height)
+                            if (targetW > 0 && targetH > 0) {
+                                decoder.setTargetSize(targetW, targetH)
+                            }
+                            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        }
+                    }.getOrNull()
+                    if (decoded != null) {
+                        FileOutputStream(targetFile).use { out ->
+                            decoded.compress(Bitmap.CompressFormat.JPEG, 82, out)
+                        }
+                        decoded.recycle()
+                        if (targetFile.exists() && targetFile.length() > 0L) {
+                            return targetFile.absolutePath
+                        }
                     }
-                    decoded.recycle()
-                    return targetFile.absolutePath
                 }
+
+                val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                openStream(context, decodeUri)?.use { BitmapFactory.decodeStream(it, null, boundsOptions) }
+                val origW = boundsOptions.outWidth
+                val origH = boundsOptions.outHeight
+
+                if (origW <= 0 || origH <= 0) {
+                    return imageUriStr
+                }
+
+                val (targetW, targetH) = calculateTargetDimensions(origW, origH)
+                val sampleSize = computePowerOfTwoSampleSize(origW, origH, targetW, targetH)
+
+                val decodeOptions = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                }
+                val decoded = openStream(context, decodeUri)?.use {
+                    BitmapFactory.decodeStream(it, null, decodeOptions)
+                } ?: return imageUriStr
+
+                val scaled = if (decoded.width != targetW || decoded.height != targetH) {
+                    Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
+                } else {
+                    decoded
+                }
+
+                FileOutputStream(targetFile).use { out ->
+                    scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)
+                }
+                if (scaled != decoded) decoded.recycle()
+                scaled.recycle()
+
+                if (targetFile.exists() && targetFile.length() > 0L) targetFile.absolutePath else imageUriStr
+            } finally {
+                if (stagedTemp != null) runCatching { stagedTemp.delete() }
             }
-
-            val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            openStream(context, uri)?.use { BitmapFactory.decodeStream(it, null, boundsOptions) }
-            val origW = boundsOptions.outWidth
-            val origH = boundsOptions.outHeight
-
-            if (origW <= 0 || origH <= 0) {
-                return imageUriStr
-            }
-
-            val (targetW, targetH) = calculateTargetDimensions(origW, origH)
-            val sampleSize = (origW / targetW).coerceAtLeast(1)
-
-            val decodeOptions = BitmapFactory.Options().apply {
-                inSampleSize = sampleSize
-            }
-            val decoded = openStream(context, uri)?.use {
-                BitmapFactory.decodeStream(it, null, decodeOptions)
-            } ?: return imageUriStr
-
-            val scaled = if (decoded.width != targetW || decoded.height != targetH) {
-                Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
-            } else {
-                decoded
-            }
-
-            FileOutputStream(targetFile).use { out ->
-                scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)
-            }
-            if (scaled != decoded) decoded.recycle()
-            scaled.recycle()
-
-            targetFile.absolutePath
         } catch (_: Throwable) {
             imageUriStr
         }
+    }
+
+    internal fun computePowerOfTwoSampleSize(origW: Int, origH: Int, reqW: Int, reqH: Int): Int {
+        if (origW <= 0 || origH <= 0 || reqW <= 0 || reqH <= 0) return 1
+        var sample = 1
+        while ((origW / (sample * 2)) >= reqW && (origH / (sample * 2)) >= reqH) {
+            sample *= 2
+        }
+        return sample.coerceAtLeast(1)
     }
 
     fun openStream(context: Context, uri: Uri): InputStream? {
@@ -279,7 +317,7 @@ object ChatImageStore {
             val origH = bounds.outHeight
             if (origW <= 0 || origH <= 0) return null
 
-            val sample = maxOf(origW / maxDimension, origH / maxDimension).coerceAtLeast(1)
+            val sample = computePowerOfTwoSampleSize(origW, origH, maxDimension, maxDimension)
             val opts = BitmapFactory.Options().apply {
                 inSampleSize = sample
                 inPreferredConfig = Bitmap.Config.RGB_565
@@ -312,7 +350,7 @@ object ChatImageStore {
             val origH = bounds.outHeight
             if (origW <= 0 || origH <= 0) return null
 
-            val sample = maxOf(origW / maxDimension, origH / maxDimension).coerceAtLeast(1)
+            val sample = computePowerOfTwoSampleSize(origW, origH, maxDimension, maxDimension)
             val opts = BitmapFactory.Options().apply {
                 inSampleSize = sample
             }

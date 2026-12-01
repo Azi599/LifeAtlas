@@ -1,8 +1,8 @@
 # 当前工作状态
 
-更新于 2026-11-29。源码位于 `C:\Users\lala\Documents\Codex\2026-11-13\https-chatgpt-com-share-6af655f8-a764\work\LifeAtlas`（分支 `build/verify-android`），构建缓存、测试产物与安装包位于 D 盘。架构设计、数据底层、Agent 引擎、视觉与交互全部围绕「原生自由 Agent + 简洁优雅体验」统一迭代。
+更新于 2026-12-01。源码位于 `C:\Users\lala\Documents\Codex\2026-11-13\https-chatgpt-com-share-6af655f8-a764\work\LifeAtlas`（分支 `build/verify-android`），构建缓存、测试产物与安装包位于 D 盘。架构设计、数据底层、Agent 引擎、视觉与交互全部围绕「原生自由 Agent + 简洁优雅体验」统一迭代。
 
-> **发版硬性规范**：每次发版必须以 `:app:assembleStandaloneRelease`（R8 代码压缩 + 资源缩减 + `isDebuggable = false` + ART Baseline Profile）产出规范命名的 APK（`D:\ai-projects\LifeAtlas\outputs\LifeAtlas-v<ver>-c<code>.apk`），同步递增 `gradle.properties` 中的 `atlasVersionCode`（+1）与 `atlasVersionName`（及 `app/build.gradle.kts` 默认值），经 `aapt2 dump badging`（核验包名 `com.lifeatlas.app.newhost.test` 且无 `application-debuggable`）与 `apksigner verify`（锁定签名指纹不变）验收通过，完成 Git commit + 同名 tag 后，再通过 `Publish-GitHubRelease.ps1` 推送含详尽 Markdown 日志的 GitHub Release。当前正式版本：**`versionCode = 39` / `versionName = 0.4.7`**（`4.58 MB` 真 Release 包）。
+> **发版硬性规范**：每次发版必须以 `:app:assembleStandaloneRelease`（R8 代码压缩 + 资源缩减 + `isDebuggable = false` + ART Baseline Profile）产出规范命名的 APK（`D:\ai-projects\LifeAtlas\outputs\LifeAtlas-v<ver>-c<code>.apk`），同步递增 `gradle.properties` 中的 `atlasVersionCode`（+1）与 `atlasVersionName`（及 `app/build.gradle.kts` 默认值），经 `aapt2 dump badging`（核验包名 `com.lifeatlas.app.newhost.test` 且无 `application-debuggable`）与 `apksigner verify`（锁定签名指纹不变）验收通过，完成 Git commit + 同名 tag 后，再通过 `Publish-GitHubRelease.ps1` 推送含详尽 Markdown 日志的 GitHub Release。当前正式版本：**`versionCode = 40` / `versionName = 0.4.8`**（`4.59 MB` 真 Release 包）。
 
 ## 防复发工程铁律（2026-11-27 沉淀，2026-11-29 扩充，后续每次改动必检）
 
@@ -14,7 +14,22 @@
 6. **多模型协议统一收口 + 富文本思考渲染**：Responses API 统一在 `chatTurn` 入口强制流式，完整解析 `reasoning_summary_part.added/done`、`reasoning_summary_text.delta/done`、`reasoning_text.delta` 与双键工具流；思考正文统一复用 `ChatMarkdownText(compact=true, muted=true)`，禁止裸 `Text()` 暴露 `**` 星号。
 7. **真 Release 交付 + Git 版本化 + 运行时数据自检**：禁止以可调试 `debug` 包作为正式交付，统一走 `release`（保留 `.test` 后缀与锁定证书、关闭 `isDebuggable`、开启 R8 与 `proguard-rules.pro` 保护枚举/Serializable/ViewModel）；每次发版先完成 Git 提交与打标；应用启动自动运行 `DataIntegrityChecker` 四项一致性核对。
 
-## 最新实现概览（2026-11-29）
+## 最新实现概览（2026-12-01）
+
+### 000000000. 真机使用深度体检专项修复：根治多图丢图、折叠冗余依据卡、余额卡去重与精准记账（`0.4.8 / c40` 已发布 GitHub Release）
+- **彻底根治多图发送丢失第二张图（`AtlasModel.kt` / `ChatImageStore.kt` / `MainActivity.kt`）**：
+  - `addAttachments(..., forceImage = true)` 对相册选图、拍照与图片分享强制归类为 `AttachmentCategory.IMAGE`，解决 Android 14+/Photo Picker 无扩展名或空 MIME URI 被误判为 `UNSUPPORTED` 丢图的问题；移除主线程同步 `resolveMetadata`；
+  - 新增按附件 ID 追踪的并行后台落盘任务 `attachmentPrepJobs`，提交前先 `await()` 在途任务且图片统一走 `ChatImageStore.saveReadableCopy`（不再误走 `ChatAttachmentStore.saveAttachmentCopy`），`localCopies` 优先复用已落盘路径，`ChatImageStore.saveReadableCopy` 增加先单次落盘临时文件再解码的容错兜底，彻底消灭并发争抢 `content://` 临时授权导致丢图；
+  - `submitAttachments` 与 `submitReplyJob` 通过 `collectDraftImageUris` 合并 `images` 与 `attachments` 图片 URI 有序并集；`MainActivity.absorbShareIntent` 同时兼容 `image/*` / `*/*` 与 `EXTRA_STREAM` + `clipData` 去重接收多图分享。
+- **消除对话查询卡片刷屏、重复余额卡与重开 App 停在中间（`Results.kt` / `MainActivity.kt` / `HomeComposer.kt`）**：
+  - 当 AI 已给出完整自然语言回答时，`QueryRecords`（查询记录列表）与 `ExplorationResult`（组合分析依据）默认折叠为与「已深度思考」同风格的极简可展开胶囊条，不再铺满整屏喧宾夺主，同时消除首页重开后异步撑高导致的滚动错位；
+  - `QueryRecords` 展开列表内金额统一按收支方向套用翡翠青/珊瑚红语义色；
+  - 新增 `retainedBalanceProjectionKeys` 按步骤自然序对同一账户余额卡严格去重（只保留最新推算项），并明确标注「当前实时余额 · 随最新流水自动更新」；
+  - 移除紧贴每条用户气泡右侧的孤立菱形收藏图标，将带清晰中文的「收藏 / 已收藏」统一收纳至回复底部轻操作行与用户气泡长按菜单；同步增强 `ON_RESUME` 与异步落稳后的克制贴底校准。
+- **多模态账单批量导入精度提升 + 内存峰值压降 + 细节收口（`Planner.kt` / `ChatImageStore.kt` / `HomeComposer.kt` / `PlanModeUi.kt` / `AndroidManifest.xml`）**：
+  - `Planner.kt` 系统提示词强化批量账单导入必须逐笔填写精确发生日期 `date`、本地时刻 `occurredAt` 与辨识度 `recordTitle`（如「微信红包 · 来自 Karl」），对账补差额前先查近 48 小时流水防重；
+  - `ChatThumbnailCache` 改为 8 MB 字节上限管理、`decodeThumbnail`/`decodeFull` 规范化 2 的幂次采样、`ImagePreviewDialog` 预览上限调优至 1600px，降低多图场景显存/RSS 峰值；
+  - `AndroidManifest.xml` 开启 `android:enableOnBackInvokedCallback="true"` 适配 Android 15/16 预测性返回；`PlanModeUi.kt` 紧凑优化「近期小结」卡片排版；JVM 单测扩充至 **140/140** 全绿。
 
 ### 00000000. 极简原生 UI 回归 + AI 全应用真权限与语义自动验货 + 清理顶栏孤立按钮（`0.4.7 / v39` 已发布 GitHub Release）
 - **AI 全应用可读 + 全权限操作 + 语义自动验货（`AtlasModel.kt` / `PlanningContext.kt` / `PlanModeStore.kt` / `AgentTools.kt` / `Planner.kt`）**：
@@ -161,5 +176,5 @@
 
 | 类型 | 路径 | 大小（字节） | 版本 | 修改时间 | SHA-256 |
 | --- | --- | --- | --- | --- | --- |
-| **最新正式交付包（已覆盖更新并同步 GitHub Release `v0.4.5-c37`）** | `D:\ai-projects\LifeAtlas\outputs\LifeAtlas-v31.apk` | `30,211,449`（28.81 MB） | `0.4.5 (v37)` | `2026-11-29` | `c19fd4cd6927e5c9d98ea48db53d15ebd9e0f4125ae8eb6e1030d853088b6f15` |
-| **构建产物包（与正式包同源一致）** | `D:\ai-projects\LifeAtlas\build\app\outputs\apk\standalone\debug\app-standalone-debug.apk` | `30,211,449`（28.81 MB） | `0.4.5 (v37)` | `2026-11-29` | `c19fd4cd6927e5c9d98ea48db53d15ebd9e0f4125ae8eb6e1030d853088b6f15` |
+| **最新正式交付包（已同步 GitHub Release `v0.4.8-c40`，真 Release R8 + ART Baseline Profile）** | `D:\ai-projects\LifeAtlas\outputs\LifeAtlas-v0.4.8-c40.apk` | `4,814,564`（4.59 MB） | `0.4.8 (c40)` | `2026-12-01` | `0aa678d5577e870e767ceb3c626871785d0928803ae054e84cab8d213d5b64d4` |
+| **构建产物包（与正式包同源一致）** | `D:\ai-projects\LifeAtlas\build\app\outputs\apk\standalone\release\app-standalone-release.apk` | `4,814,564`（4.59 MB） | `0.4.8 (c40)` | `2026-12-01` | `0aa678d5577e870e767ceb3c626871785d0928803ae054e84cab8d213d5b64d4` |

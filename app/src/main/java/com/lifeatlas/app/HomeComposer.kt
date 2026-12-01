@@ -134,13 +134,15 @@ internal fun HomeMessage(
     text: String,
     onCopy: (() -> Unit)? = null,
     onEditResend: ((String) -> Unit)? = null,
+    starred: Boolean = false,
+    onToggleStar: (() -> Unit)? = null,
     onDelete: (() -> Unit)? = null
 ) {
     val colors = MaterialTheme.colorScheme
     val tokens = LocalAtlasTokens.current
     val clipboard = LocalClipboardManager.current
     val haptics = rememberAtlasHaptics()
-    val hasMenu = onCopy != null || onEditResend != null || onDelete != null
+    val hasMenu = onCopy != null || onEditResend != null || onToggleStar != null || onDelete != null
     var menuOpen by remember { mutableStateOf(false) }
     val bubbleShape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 6.dp)
     BoxWithConstraints(
@@ -219,6 +221,15 @@ internal fun HomeMessage(
                             }
                         )
                     }
+                    if (onToggleStar != null) {
+                        DropdownMenuItem(
+                            text = { Text(if (starred) "取消收藏" else "收藏此轮") },
+                            onClick = {
+                                menuOpen = false
+                                onToggleStar()
+                            }
+                        )
+                    }
                     if (onDelete != null) {
                         HorizontalDivider()
                         DropdownMenuItem(
@@ -269,6 +280,8 @@ internal fun HomeRequestMessages(
     onPreviewImage: (String) -> Unit = {},
     onCopyMessage: (() -> Unit)? = null,
     onEditResend: ((String) -> Unit)? = null,
+    starred: Boolean = false,
+    onToggleStar: (() -> Unit)? = null,
     onDeleteTurn: (() -> Unit)? = null
 ) {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -281,6 +294,8 @@ internal fun HomeRequestMessages(
             text = request.input,
             onCopy = onCopyMessage,
             onEditResend = onEditResend,
+            starred = starred,
+            onToggleStar = onToggleStar,
             onDelete = onDeleteTurn
         )
         request.exchanges.forEach { exchange ->
@@ -304,6 +319,8 @@ internal fun HomeRequestMessages(
                 text = exchange.s("reply"),
                 onCopy = onCopyMessage,
                 onEditResend = onEditResend,
+                starred = starred,
+                onToggleStar = onToggleStar,
                 onDelete = onDeleteTurn
             )
         }
@@ -463,7 +480,7 @@ internal fun ImagePreviewDialog(imagePath: String, onDismiss: () -> Unit) {
     val fullBitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, imagePath, context) {
         loaded = false
         value = withContext(Dispatchers.IO) {
-            ChatImageStore.decodeFull(context, imagePath, 2048)?.asImageBitmap()
+            ChatImageStore.decodeFull(context, imagePath, 1600)?.asImageBitmap()
         }
         loaded = true
     }

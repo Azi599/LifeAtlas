@@ -100,7 +100,8 @@ import org.json.JSONObject
         }
         if(result.has("retryPlan"))OutlinedButton(onClick={onRetry(result.getJSONObject("retryPlan"))}){Text("重试剩余操作")}
 
-        val openedIds = mutableSetOf<String>()
+    val openedIds = mutableSetOf<String>()
+        val retainedBalanceKeys = remember(result) { retainedBalanceProjectionKeys(steps) }
         steps.keys().forEach { key ->
             val saved = steps.optJSONObject(key) ?: return@forEach
             val value = if (store != null && LiveReadActions.requiresCurrentData(saved)) {
@@ -125,7 +126,7 @@ import org.json.JSONObject
                 }
             }
             val savableRequest = if (onSaveInsight != null) LiveReadActions.requestFor(saved) else null
-            if (value.optBoolean("exploration")) ExplorationResult(value, onOpenRecords)
+            if (value.optBoolean("exploration")) ExplorationResult(value, onOpenRecords, collapsible = hasNaturalAnswer)
             value.optJSONObject("analysis")?.let { ChatAnalysisCard(it, onOpenRecords) }
             value.optJSONObject("savedEvent")?.let { event ->
                 val title = eventTitle("text", event.s("raw_input"), "文字记录")
@@ -193,7 +194,7 @@ import org.json.JSONObject
             }
 
             if(value.has("records")) {
-                QueryRecords(value, onFact, onOpenRecords, hideSummary = hasNaturalAnswer)
+                QueryRecords(value, objects, onFact, onOpenRecords, hideSummary = hasNaturalAnswer, collapsible = hasNaturalAnswer)
             }
             if(value.has("method") && (value.has("metricId") || value.has("querySummary")) && !value.has("records")) {
                 val metric = objects.firstOrNull { it.s("id") == value.s("metricId") }
@@ -373,7 +374,7 @@ import org.json.JSONObject
                     Text("${value.s("from")} — ${value.s("to")}",style=MaterialTheme.typography.bodySmall)
                 }
             }
-            if(value.optBoolean("balanceProjection")) OutlinedCard(Modifier.fillMaxWidth()){
+            if(value.optBoolean("balanceProjection") && key in retainedBalanceKeys) OutlinedCard(Modifier.fillMaxWidth()){
                 val colors = MaterialTheme.colorScheme
                 val tokens = LocalAtlasTokens.current
                 Column(
@@ -387,13 +388,21 @@ import org.json.JSONObject
                 ){
                     val unit = value.s("unit").let { if (it == "CNY") "元" else it }
                     val account = value.s("displayName").ifBlank { value.s("account", "账户") }
-                    val heading = if (value.optBoolean("liveBalance")) "$account · 当前余额" else "$account · ${value.s("asOf")} 余额"
+                    val isLiveBalance = value.optBoolean("liveBalance")
+                    val heading = if (isLiveBalance) "$account · 当前实时余额" else "$account · ${value.s("asOf")} 余额"
                     Text(heading, style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
                     val amount = value.s("value")
                     Text(if (amount.isBlank()) value.s("reason", "余额待核对") else "$amount $unit",
                         style = MaterialTheme.typography.headlineSmall, color = colors.primary)
-                    if (value.s("anchorDate").isNotBlank()) {
-                        Text("实测于 ${value.s("anchorDate")}", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    val anchorDate = value.s("anchorDate")
+                    val subNote = when {
+                        isLiveBalance && anchorDate.isNotBlank() -> "随最新流水自动更新 · 实测于 $anchorDate"
+                        anchorDate.isNotBlank() -> "实测于 $anchorDate"
+                        isLiveBalance -> "随最新流水自动更新"
+                        else -> ""
+                    }
+                    if (subNote.isNotBlank()) {
+                        Text(subNote, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                     }
                 }
             }
@@ -515,8 +524,90 @@ private fun ReasoningDisclosureBar(reasoning: String) {
     }
 }
 
+/**
+ * 对同一轮执行步骤中的余额卡片按账户去重，按步骤自然序只保留最后一次（最新推算）的步骤键，
+ * 避免同一轮回答下重复渲染两张相同的账户余额卡片。
+ */
+internal fun retainedBalanceProjectionKeys(steps: JSONObject): Set<String> {
+    val stepKeyRegex = Regex("""^(.*?)(\d+)$""")
+    val sortedKeys = steps.keys().asSequence().toList().sortedWith(
+        compareBy<String>(
+            { key -> stepKeyRegex.matchEntire(key)?.groupValues?.get(1) ?: key },
+            { key -> stepKeyRegex.matchEntire(key)?.groupValues?.get(2)?.toLongOrNull() ?: Long.MIN_VALUE },
+            { it }
+        )
+    )
+    val lastKeyByAccount = linkedMapOf<String, String>()
+    sortedKeys.forEach { key ->
+        val step = steps.optJSONObject(key) ?: return@forEach
+        if (!step.optBoolean("balanceProjection")) return@forEach
+        val accountId = step.s("snapshotMetricId").trim().ifBlank {
+            step.s("displayName").trim().ifBlank { step.s("account").trim() }.lowercase()
+        }.ifBlank { key }
+        val asOfTag = if (step.optBoolean("liveBalance")) "live" else step.s("asOf").trim()
+        lastKeyByAccount["$accountId|$asOfTag"] = key
+    }
+    return lastKeyByAccount.values.toSet()
+}
+
+internal fun buildExplorationDisclosureLabel(result: JSONObject): String {
+    val lines = result.s("querySummary").lineSequence().map(String::trim).filter(String::isNotBlank).toList()
+    val highlight = lines.lastOrNull { line ->
+        !line.matches(Regex("""\d{4}-\d{2}-\d{2}\s*[—–-]\s*\d{4}-\d{2}-\d{2}""")) &&
+            line != "全部" && line != "汇总"
+    }?.take(28).orEmpty()
+    return if (highlight.isNotBlank()) "分析依据 · $highlight" else "查看分析依据"
+}
+
+internal fun buildQueryRecordsDisclosureLabel(result: JSONObject): String {
+    val recordsCount = result.optJSONArray("records")?.length() ?: 0
+    val totalCount = result.optLong("totalCount", recordsCount.toLong()).coerceAtLeast(recordsCount.toLong())
+    return if (totalCount > recordsCount) {
+        "依据记录 · 共 $totalCount 条"
+    } else {
+        "依据记录 · $recordsCount 条"
+    }
+}
+
 @Composable
-private fun ExplorationResult(result: JSONObject, onOpenRecords: ((AnalysisRecordsRequest) -> Unit)?) {
+private fun EvidenceDisclosurePill(
+    label: String,
+    expanded: Boolean,
+    tag: String,
+    onToggle: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    val tokens = LocalAtlasTokens.current
+    Surface(
+        onClick = onToggle,
+        modifier = Modifier.testTag(tag),
+        shape = RoundedCornerShape(12.dp),
+        color = colors.surfaceContainerLow.copy(alpha = 0.78f),
+        border = BorderStroke(1.dp, tokens.controlBorder.copy(alpha = 0.8f))
+    ) {
+        Row(
+            Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            AtlasGlyph(AtlasSymbol.Analysis, colors.primary, size = 14.dp)
+            Text(
+                if (expanded) "收起 · $label" else "$label · 查看",
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun ExplorationResult(
+    result: JSONObject,
+    onOpenRecords: ((AnalysisRecordsRequest) -> Unit)?,
+    collapsible: Boolean = false
+) {
     val colors = MaterialTheme.colorScheme
     val summary = result.s("querySummary")
     val args = result.optJSONObject("_readRequest")?.optJSONObject("args")
@@ -565,7 +656,6 @@ private fun ExplorationResult(result: JSONObject, onOpenRecords: ((AnalysisRecor
             }
         }
     }
-    val hasLinks = onOpenRecords != null && evidenceEntries.isNotEmpty()
     val linked = buildAnnotatedString {
         append(summary)
         if (onOpenRecords != null && args != null && cells != null) {
@@ -583,32 +673,43 @@ private fun ExplorationResult(result: JSONObject, onOpenRecords: ((AnalysisRecor
         }
     }
     var showEvidenceSheet by remember(result) { mutableStateOf(false) }
-    OutlinedCard(Modifier.fillMaxWidth().atlasEntrance(key = summary.hashCode())) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                AtlasIconBadge(
-                    symbol = AtlasSymbol.Ai,
-                    tint = colors.primary,
-                    containerColor = colors.primaryContainer,
-                    size = 28.dp,
-                    iconSize = 15.dp
-                )
-                Text("组合分析", style = MaterialTheme.typography.labelLarge, color = colors.primary)
-                if (hasLinks) {
-                    Text("· 可点击高亮或下方按钮核对依据", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
-                }
-            }
-            Text(linked, style = MaterialTheme.typography.bodyMedium)
-            val openEvidence = onOpenRecords
-            if (openEvidence != null && evidenceEntries.isNotEmpty()) {
-                OutlinedButton(
-                    onClick = {
-                        if (evidenceEntries.size == 1) openEvidence(evidenceEntries.single().request)
-                        else showEvidenceSheet = true
-                    },
-                    modifier = Modifier.heightIn(min = 48.dp).testTag("exploration-evidence-action")
-                ) {
-                    Text(if (evidenceEntries.size == 1) "核对依据记录" else "核对全部依据（${evidenceEntries.size} 项）")
+    var cardExpanded by remember(result, collapsible) { mutableStateOf(!collapsible) }
+    val disclosureLabel = remember(result) { buildExplorationDisclosureLabel(result) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (collapsible) {
+            EvidenceDisclosurePill(
+                label = disclosureLabel,
+                expanded = cardExpanded,
+                tag = "exploration-disclosure-toggle",
+                onToggle = { cardExpanded = !cardExpanded }
+            )
+        }
+        AnimatedVisibility(
+            visible = cardExpanded,
+            enter = fadeIn(tween(180)) + expandVertically(tween(220)),
+            exit = fadeOut(tween(150)) + shrinkVertically(tween(180))
+        ) {
+            OutlinedCard(Modifier.fillMaxWidth().atlasEntrance(key = summary.hashCode())) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AtlasDualPillAccent(height = 14.dp)
+                        Text("分析依据", style = MaterialTheme.typography.titleSmall, color = colors.onSurface)
+                    }
+                    Text(linked, style = MaterialTheme.typography.bodyMedium)
+                    val openEvidence = onOpenRecords
+                    if (openEvidence != null && evidenceEntries.isNotEmpty()) {
+                        TextButton(
+                            onClick = {
+                                if (evidenceEntries.size == 1) openEvidence(evidenceEntries.single().request)
+                                else showEvidenceSheet = true
+                            },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                            modifier = Modifier.heightIn(min = 36.dp).testTag("exploration-evidence-action")
+                        ) {
+                            Text(if (evidenceEntries.size == 1) "核对原始记录" else "核对全部依据（${evidenceEntries.size} 项）")
+                        }
+                    }
                 }
             }
         }
@@ -787,9 +888,11 @@ private fun SavedRecordRow(row: JSONObject, objects: List<JSONObject>, onAnalyze
 @Composable
 private fun QueryRecords(
     result: JSONObject,
+    objects: List<JSONObject>,
     onFact: (JSONObject) -> Unit,
     onOpenRecords: ((AnalysisRecordsRequest) -> Unit)?,
-    hideSummary: Boolean = false
+    hideSummary: Boolean = false,
+    collapsible: Boolean = false
 ) {
     val records = result.getJSONArray("records").objects()
     val lookup = result.optJSONObject("lookup")?.let(RecordFilter::fromJson)
@@ -805,48 +908,79 @@ private fun QueryRecords(
         return
     }
     var expanded by remember(records) { mutableStateOf(false) }
+    var cardExpanded by remember(result, collapsible) { mutableStateOf(!collapsible) }
     val evidence = fullLookup?.recordsRequest("查询记录") ?: result.metricAggregateRecords("查询记录")
+    val disclosureLabel = remember(result) { buildQueryRecordsDisclosureLabel(result) }
+    val metricConfigById = remember(objects) {
+        objects.associate { obj -> obj.s("id") to runCatching { JSONObject(obj.s("config", "{}")) }.getOrDefault(JSONObject()) }
+    }
+    val tokens = LocalAtlasTokens.current
+    val colors = MaterialTheme.colorScheme
+
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (summary.isNotBlank() && !hideSummary) {
-            Text(summary, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.testTag("query-summary"))
+        if (collapsible) {
+            EvidenceDisclosurePill(
+                label = disclosureLabel,
+                expanded = cardExpanded,
+                tag = "query-records-disclosure-toggle",
+                onToggle = { cardExpanded = !cardExpanded }
+            )
         }
-        if ((more || totalCount > records.size) && evidence != null && onOpenRecords != null) {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                TextButton(
-                    onClick = { onOpenRecords(evidence) },
-                    modifier = Modifier.testTag("open-all-records")
-                ) { Text("查看全部查询结果") }
-                if (fullLookup != null) {
-                    TextButton(
-                        onClick = { onOpenRecords(fullLookup.copy(ascending = true).recordsRequest("最早记录")) },
-                        modifier = Modifier.testTag("open-earliest-record")
-                    ) { Text("查看最早记录") }
+        AnimatedVisibility(
+            visible = cardExpanded,
+            enter = fadeIn(tween(180)) + expandVertically(tween(220)),
+            exit = fadeOut(tween(150)) + shrinkVertically(tween(180))
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (summary.isNotBlank() && !hideSummary) {
+                    Text(summary, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.testTag("query-summary"))
                 }
-            }
-        }
-        val sectionHeader = when {
-            more && totalCount > records.size -> "已列出 ${records.size} 条记录（共 $totalCount 条）"
-            more -> "已列出 ${records.size} 条记录"
-            else -> "查到 ${records.size} 条记录"
-        }
-        AtlasSectionTitle(sectionHeader)
-        lookup?.let {
-            Text("${it.order.label} · ${it.rangeLabel()}", color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.labelMedium)
-        }
-        OutlinedCard(Modifier.fillMaxWidth()) {
-            val shown = if (expanded) records else records.take(6)
-            shown.forEachIndexed { index, row ->
-                if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 14.dp))
-                val note = row.optInt("is_note") == 1
-                val title = if (note) eventTitle("text", row.s("raw_input"), "文字记录") else recordTitle(row)
-                val value = if (note) "" else recordDisplayValue(row)
-                val time = timelineTime(row, includeDate = true).ifBlank { row.s("local_date") }
-                val detail = (listOf(time) + analysisInputLabels(row)).filter(String::isNotBlank).joinToString("\n")
-                ResultRow(title, value, detail, { onFact(row) })
-            }
-            if (records.size > 6) TextButton(onClick = { expanded = !expanded }, modifier = Modifier.padding(horizontal = 4.dp)) {
-                Text(if (expanded) "收起" else "展开其余 ${records.size - 6} 条")
+                if ((more || totalCount > records.size) && evidence != null && onOpenRecords != null) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        TextButton(
+                            onClick = { onOpenRecords(evidence) },
+                            modifier = Modifier.testTag("open-all-records")
+                        ) { Text("查看全部查询结果") }
+                        if (fullLookup != null) {
+                            TextButton(
+                                onClick = { onOpenRecords(fullLookup.copy(ascending = true).recordsRequest("最早记录")) },
+                                modifier = Modifier.testTag("open-earliest-record")
+                            ) { Text("查看最早记录") }
+                        }
+                    }
+                }
+                val sectionHeader = when {
+                    more && totalCount > records.size -> "已列出 ${records.size} 条记录（共 $totalCount 条）"
+                    more -> "已列出 ${records.size} 条记录"
+                    else -> "查到 ${records.size} 条记录"
+                }
+                AtlasSectionTitle(sectionHeader)
+                lookup?.let {
+                    Text("${it.order.label} · ${it.rangeLabel()}", color = colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelMedium)
+                }
+                OutlinedCard(Modifier.fillMaxWidth()) {
+                    val shown = if (expanded) records else records.take(6)
+                    shown.forEachIndexed { index, row ->
+                        if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 14.dp))
+                        val note = row.optInt("is_note") == 1
+                        val title = if (note) eventTitle("text", row.s("raw_input"), "文字记录") else recordTitle(row)
+                        val value = if (note) "" else recordDisplayValue(row)
+                        val time = timelineTime(row, includeDate = true).ifBlank { row.s("local_date") }
+                        val detail = (listOf(time) + analysisInputLabels(row)).filter(String::isNotBlank).joinToString("\n")
+                        val rowConfig = if (note) null else {
+                            metricConfigById[row.s("metric_id").ifBlank { row.s("metricId") }]
+                                ?: runCatching { JSONObject(row.s("metric_config", "{}")) }.getOrNull()
+                        }
+                        val flowColor = if (note) androidx.compose.ui.graphics.Color.Unspecified else {
+                            semanticFlowColor(resolveRecordFlowDirection(row, rowConfig), tokens, colors)
+                        }
+                        ResultRow(title, value, detail, { onFact(row) }, valueColor = flowColor)
+                    }
+                    if (records.size > 6) TextButton(onClick = { expanded = !expanded }, modifier = Modifier.padding(horizontal = 4.dp)) {
+                        Text(if (expanded) "收起" else "展开其余 ${records.size - 6} 条")
+                    }
+                }
             }
         }
     }

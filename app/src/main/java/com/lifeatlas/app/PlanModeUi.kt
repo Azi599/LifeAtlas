@@ -492,26 +492,38 @@ private fun CatchUpSummaryCard(
             Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text("近期小结", style = MaterialTheme.typography.titleSmall)
-                TextButton(
-                    onClick = onDismiss,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                    modifier = Modifier.heightIn(min = 32.dp)
-                ) { Text("知道了", style = MaterialTheme.typography.labelMedium) }
-            }
-
             val notes = buildList {
                 if (summary.graceWaivedCount > 0) add("免扣盾挡掉 ${summary.graceWaivedCount} 次")
                 if (summary.deductedTotal > 0) add("扣 ${summary.deductedTotal} 星辉")
                 if (summary.cappedWaivedCount > 0) add("其余 ${summary.cappedWaivedCount} 次已封顶免扣")
             }.joinToString(" · ")
-            if (notes.isNotBlank()) {
-                Text(notes, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("近期小结", style = MaterialTheme.typography.titleSmall)
+                    if (notes.isNotBlank()) {
+                        Text(
+                            notes,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                TextButton(
+                    onClick = onDismiss,
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
+                    modifier = Modifier.heightIn(min = 32.dp)
+                ) { Text("知道了", style = MaterialTheme.typography.labelMedium) }
             }
 
             actionableItems.forEach { item ->

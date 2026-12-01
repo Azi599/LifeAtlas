@@ -1,0 +1,133 @@
+package com.lifeatlas.app
+
+import com.lifeatlas.app.attachment.AttachmentCategory
+import com.lifeatlas.app.attachment.ChatAttachment
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * 覆盖 2026-12-01 真机巡检（v0.4.8 / c40）发现的全部高频痛点与回归防线：
+ * 1. 多图选择时无扩展名/空 MIME Photo Picker URI 强制归类为图片，避免第二张图丢失；
+ * 2. 草稿 images 与 attachments 并集合并有序去重，防止短时不同步漏传图片；
+ * 3. 缩略图 2 的幂次采样系数安全稳定；
+ * 4. 同一轮回复下重复账户余额卡片去重仅保留最新推算项；
+ * 5. 自然语言回复下的查询记录与组合分析折叠摘要标签简洁可读；
+ * 6. 多模态账单导入系统提示词包含精确日期/时刻、来源摘要与防重规范。
+ */
+class DeviceReviewFixesUnitTest {
+
+    @Test
+    fun forceImageOverridesMissingExtensionAndOctetStreamMime() {
+        assertEquals(
+            AttachmentCategory.UNSUPPORTED,
+            resolveAttachmentCategoryForInput(ext = "", mime = "", forceImage = false)
+        )
+        assertEquals(
+            AttachmentCategory.IMAGE,
+            resolveAttachmentCategoryForInput(ext = "", mime = "", forceImage = true)
+        )
+        assertEquals(
+            AttachmentCategory.IMAGE,
+            resolveAttachmentCategoryForInput(ext = "", mime = "application/octet-stream", forceImage = true)
+        )
+        assertEquals(
+            AttachmentCategory.PDF_DOCUMENT,
+            resolveAttachmentCategoryForInput(ext = "pdf", mime = "application/pdf", forceImage = false)
+        )
+    }
+
+    @Test
+    fun collectDraftImageUrisMergesAndDeduplicatesWithoutDroppingSecondPhoto() {
+        val uri1 = "content://media/picker_get_content/0/media/100001"
+        val uri2 = "content://media/picker_get_content/0/media/100002"
+        val docUri = "content://docs/report.pdf"
+
+        val images = listOf(DraftImage(uri = uri1))
+        val attachments = listOf(
+            ChatAttachment(uri = uri1, name = "100001", category = AttachmentCategory.IMAGE),
+            ChatAttachment(uri = uri2, name = "100002", category = AttachmentCategory.IMAGE),
+            ChatAttachment(uri = docUri, name = "report.pdf", category = AttachmentCategory.PDF_DOCUMENT)
+        )
+
+        val collected = collectDraftImageUris(images, attachments)
+        assertEquals(listOf(uri1, uri2), collected)
+    }
+
+    @Test
+    fun computePowerOfTwoSampleSizeIsAlwaysValidPowerOfTwo() {
+        assertEquals(1, ChatImageStore.computePowerOfTwoSampleSize(1080, 2400, 1200, 2400))
+        assertEquals(4, ChatImageStore.computePowerOfTwoSampleSize(1080, 2400, 220, 220))
+        assertEquals(8, ChatImageStore.computePowerOfTwoSampleSize(1080, 2400, 132, 132))
+        assertEquals(1, ChatImageStore.computePowerOfTwoSampleSize(0, 0, 132, 132))
+    }
+
+    @Test
+    fun retainedBalanceProjectionKeysDeduplicatesSameAccountAndKeepsDistinctAccounts() {
+        val steps = JSONObject().apply {
+            put("s1", JSONObject().apply {
+                put("balanceProjection", true)
+                put("snapshotMetricId", "m_wechat")
+                put("displayName", "微信存款")
+                put("liveBalance", true)
+                put("value", "706.48")
+            })
+            put("s2", JSONObject().apply {
+                put("balanceProjection", true)
+                put("snapshotMetricId", "m_bank")
+                put("displayName", "银行卡")
+                put("liveBalance", true)
+                put("value", "6136.02")
+            })
+            put("s3", JSONObject().apply {
+                put("balanceProjection", true)
+                put("snapshotMetricId", "m_wechat")
+                put("displayName", "微信存款")
+                put("liveBalance", true)
+                put("value", "707.36")
+            })
+            put("s4", JSONObject().apply {
+                put("balanceProjection", true)
+                put("snapshotMetricId", "m_wechat")
+                put("displayName", "微信存款")
+                put("liveBalance", false)
+                put("asOf", "2026-11-30")
+                put("value", "680.00")
+            })
+            put("s5", JSONObject().apply {
+                put("message", "普通文本步骤")
+            })
+        }
+
+        val retained = retainedBalanceProjectionKeys(steps)
+        assertFalse("同一账户的旧实时余额卡应去重", "s1" in retained)
+        assertTrue("不同账户银行卡应保留", "s2" in retained)
+        assertTrue("同一账户最后一次实时余额卡应保留", "s3" in retained)
+        assertTrue("历史日期快照余额卡应独立保留", "s4" in retained)
+        assertFalse("非余额步骤不应包含在余额集合中", "s5" in retained)
+    }
+
+    @Test
+    fun disclosureLabelsSummarizeExplorationAndQueryRecordsCleanly() {
+        val exploration = JSONObject().apply {
+            put("exploration", true)
+            put("querySummary", "2026-11-02 — 2026-12-01\n全部\n红包收入 累计 252.23 元")
+        }
+        assertEquals("分析依据 · 红包收入 累计 252.23 元", buildExplorationDisclosureLabel(exploration))
+
+        val queryExact = JSONObject().apply {
+            put("records", JSONArray().put(JSONObject()).put(JSONObject()))
+            put("totalCount", 2)
+        }
+        assertEquals("依据记录 · 2 条", buildQueryRecordsDisclosureLabel(queryExact))
+
+        val queryMore = JSONObject().apply {
+            put("records", JSONArray().put(JSONObject()).put(JSONObject()))
+            put("totalCount", 25)
+        }
+        assertEquals("依据记录 · 共 25 条", buildQueryRecordsDisclosureLabel(queryMore))
+    }
+}

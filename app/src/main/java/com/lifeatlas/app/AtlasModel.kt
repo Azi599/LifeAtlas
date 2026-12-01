@@ -34,6 +34,30 @@ internal fun jsonArrayAttachments(items: JSONArray?): List<ChatAttachment> = ite
 internal fun exchangeAttachments(exchange: JSONObject): List<ChatAttachment> =
     jsonArrayAttachments(exchange.optJSONArray("attachments"))
 
+/**
+ * 统一解析附件分类：凡来自图片选择器、拍照或图片分享的 URI（forceImage=true），
+ * 一律强制归类为 IMAGE，避免 Android 14+ Photo Picker 返回无扩展名或空 MIME URI 时误判为 UNSUPPORTED 而丢图。
+ */
+internal fun resolveAttachmentCategoryForInput(
+    ext: String,
+    mime: String?,
+    forceImage: Boolean
+): AttachmentCategory = if (forceImage) AttachmentCategory.IMAGE else AttachmentCategory.fromExtension(ext, mime)
+
+/**
+ * 合并草稿图片与附件列表中的所有图片 URI（按出现顺序去重），
+ * 防止两者短暂不同步时在多图发送中丢失第二张或后续图片。
+ */
+internal fun collectDraftImageUris(
+    images: List<DraftImage>,
+    attachments: List<ChatAttachment>
+): List<String> {
+    val ordered = linkedSetOf<String>()
+    images.forEach { img -> if (img.uri.isNotBlank()) ordered.add(img.uri) }
+    attachments.filter { it.isImage }.forEach { att -> if (att.uri.isNotBlank()) ordered.add(att.uri) }
+    return ordered.toList()
+}
+
 internal data class AttachmentDispatchPartition(
     val usableAttachments: List<ChatAttachment>,
     val failedDocs: List<ChatAttachment>,
@@ -339,6 +363,7 @@ class AtlasModel(app:Application):AndroidViewModel(app) {
     private val submitting = java.util.concurrent.atomic.AtomicBoolean(false)
     private val actionGeneration = java.util.concurrent.atomic.AtomicLong(0L)
     private val backgroundEnrichmentJobs = java.util.Collections.synchronizedList(mutableListOf<Job>())
+    private val attachmentPrepJobs = java.util.concurrent.ConcurrentHashMap<String, Deferred<ChatAttachment>>()
     @Volatile private var lastSubmittedKey: String = ""
     @Volatile private var lastSubmittedAtMs: Long = 0L
     @Volatile private var imageJob: Job? = null
@@ -1538,7 +1563,8 @@ class AtlasModel(app:Application):AndroidViewModel(app) {
         val current = state.value
         if ((current.images.isEmpty() && current.attachments.isEmpty()) || current.pending != null) return null
         val description = current.draft.takeIf { useDraft }.orEmpty()
-        return submitInput(description, null, current.images.map(DraftImage::uri), description)
+        val picUris = collectDraftImageUris(current.images.filterNot { it.forReply }, current.attachments.filterNot { it.forReply })
+        return submitInput(description, null, picUris, description)
     }
 
     fun setQuickRecordEnabled(enabled: Boolean) {
@@ -1828,7 +1854,7 @@ class AtlasModel(app:Application):AndroidViewModel(app) {
             saveDraft(merged)
         }
         if (imageUris.isNotEmpty()) {
-            addAttachments(imageUris)
+            addAttachments(imageUris, forceImage = true)
         }
         val notice = when {
             cleanText.isNotBlank() && imageUris.isNotEmpty() -> "已带入分享的文字与 ${imageUris.size} 张图片，发送即可整理"
@@ -1871,7 +1897,7 @@ class AtlasModel(app:Application):AndroidViewModel(app) {
     internal fun submitReplyJob(input: String = state.value.reply): kotlinx.coroutines.Job? {
         val current = state.value
         val task = current.pending?.takeIf { it.has("question") } ?: return null
-        val added = current.replyImages.map(DraftImage::uri)
+        val added = collectDraftImageUris(current.replyImages, current.replyAttachments)
         return submitInput(input, task, task.imageUris() + added, replyImageCount = added.size)
     }
 
@@ -1958,12 +1984,27 @@ class AtlasModel(app:Application):AndroidViewModel(app) {
             }
         }
         val job = launchWork(if(attached) (if(priorAttachmentHints.any{!it.isImage}) "正在读取附件" else "正在识别图片") else "正在理解需求",attached, finishesHome = true, isSubmission = true) {
-            val processedAttachments = currentDraftAttachments.map { att ->
-                val withCopy = if (att.localPath != null) att else {
-                    runCatching {
-                        val (p, sz) = ChatAttachmentStore.saveAttachmentCopy(getApplication(), att.uri)
-                        att.copy(localPath = p, sizeBytes = if (att.sizeBytes <= 0) sz else att.sizeBytes)
-                    }.getOrDefault(att)
+            val processedAttachments = currentDraftAttachments.map { rawAtt ->
+                // 若 addAttachments 的后台并发落盘协程正在处理该附件，先等待其结果，避免双协程并发争抢同一 content:// 流
+                val att = attachmentPrepJobs[rawAtt.id]?.let { pendingJob ->
+                    runCatching { pendingJob.await() }.getOrNull()
+                } ?: rawAtt
+                val hasValidLocal = att.localPath?.let { p -> java.io.File(p).let { f -> f.exists() && f.length() > 0L } } == true
+                val withCopy = if (hasValidLocal) att else {
+                    if (att.isImage) {
+                        runCatching {
+                            val copyPath = ChatImageStore.saveReadableCopy(getApplication(), att.uri)
+                            val copyFile = java.io.File(copyPath)
+                            if (copyFile.exists() && copyFile.length() > 0L && ChatImageStore.isLocalOwnedCopy(getApplication(), copyPath)) {
+                                att.copy(localPath = copyPath, sizeBytes = copyFile.length(), readingStatus = ReadingStatus.SUCCESS, errorMessage = null)
+                            } else att
+                        }.getOrDefault(att)
+                    } else {
+                        runCatching {
+                            val (p, sz) = ChatAttachmentStore.saveAttachmentCopy(getApplication(), att.uri)
+                            att.copy(localPath = p, sizeBytes = if (att.sizeBytes <= 0) sz else att.sizeBytes)
+                        }.getOrDefault(att)
+                    }
                 }
                 if (withCopy.category.readable && withCopy.readingStatus != ReadingStatus.SUCCESS && !withCopy.isImage) {
                     ChatAttachmentExtractor.extract(getApplication(), withCopy)
@@ -2016,8 +2057,10 @@ class AtlasModel(app:Application):AndroidViewModel(app) {
                 if (task == null && input.isNotBlank()) settings.prefs.edit().putString("draft", input).apply()
                 return@launchWork obj("status" to "FAILED", "message" to failMsg, "error" to failMsg)
             }
+            val processedByUri = processedAttachments.associateBy { it.uri }
             val localCopies = pictureUris.map { uri ->
-                val existingLocal = snapshotImages.firstOrNull { it.uri == uri }?.localPath
+                val existingLocal = processedByUri[uri]?.localPath
+                    ?: snapshotImages.firstOrNull { it.uri == uri }?.localPath
                     ?: snapshotAttachments.firstOrNull { it.uri == uri }?.localPath
                     ?: state.value.images.firstOrNull { it.uri == uri }?.localPath
                     ?: state.value.attachments.firstOrNull { it.uri == uri }?.localPath
@@ -2763,31 +2806,38 @@ class AtlasModel(app:Application):AndroidViewModel(app) {
         }
     }
 
-    fun addAttachments(uris: List<Uri>) {
+    fun addAttachments(uris: List<Uri>, forceImage: Boolean = false) {
         if (uris.isEmpty()) return
+        val addedBatch = mutableListOf<ChatAttachment>()
         update {
             if (submitting.get() || it.busy || it.pending?.has("steps") == true || it.quickMetricId.isNotBlank()) it
             else {
                 val replying = it.pending?.has("question") == true
-                val existingUris = it.attachments.map { a -> a.uri }.toSet()
+                val existingUris = it.attachments.map { a -> a.uri }.toSet() + it.images.map { img -> img.uri }.toSet()
+                val seenInCall = mutableSetOf<String>()
                 val newAttachments = uris.mapNotNull { uri ->
                     val uriStr = uri.toString()
-                    if (uriStr in existingUris) null
+                    if (uriStr.isBlank() || uriStr in existingUris || !seenInCall.add(uriStr)) null
                     else {
-                        val (name, size, mime) = ChatAttachmentStore.resolveMetadata(getApplication(), uri)
-                        val ext = name.substringAfterLast('.', "")
-                        val category = AttachmentCategory.fromExtension(ext, mime)
+                        val quickMime = runCatching { getApplication<Application>().contentResolver.getType(uri) }.getOrNull().orEmpty()
+                        val fallbackName = uri.lastPathSegment?.substringAfterLast('/')?.takeIf(String::isNotBlank)
+                            ?: if (forceImage) "图片_${(uriStr.hashCode() and 0xFFFF)}.jpg" else "附件_${(uriStr.hashCode() and 0xFFFF)}"
+                        val safeName = ChatAttachmentStore.sanitizeFileName(fallbackName)
+                        val ext = safeName.substringAfterLast('.', "")
+                        val category = resolveAttachmentCategoryForInput(ext, quickMime, forceImage)
                         ChatAttachment(
                             uri = uriStr,
-                            name = name,
-                            extension = ext,
-                            mimeType = mime,
-                            sizeBytes = size,
+                            name = safeName,
+                            extension = ext.ifBlank { if (forceImage) "jpg" else "" },
+                            mimeType = quickMime.ifBlank { if (forceImage) "image/jpeg" else "" },
+                            sizeBytes = 0L,
                             category = category,
                             forReply = replying
                         )
                     }
                 }
+                addedBatch.clear()
+                addedBatch.addAll(newAttachments)
                 val merged = it.attachments + newAttachments
                 val pictures = it.images.associateBy(DraftImage::uri).toMutableMap()
                 newAttachments.filter { a -> a.isImage }.forEach { img ->
@@ -2796,37 +2846,62 @@ class AtlasModel(app:Application):AndroidViewModel(app) {
                 it.copy(attachments = merged, images = pictures.values.toList())
             }
         }
-        viewModelScope.launch(Dispatchers.IO) {
-            val toProcess = state.value.attachments.filter { it.readingStatus == ReadingStatus.PENDING }
-            toProcess.forEach { att ->
-                val updated = try {
-                    if (att.isImage) {
-                        val copyPath = ChatImageStore.saveReadableCopy(getApplication(), att.uri)
-                        val copyFile = java.io.File(copyPath)
-                        if (copyFile.exists() && copyFile.length() > 0 && ChatImageStore.isLocalOwnedCopy(getApplication(), copyPath)) {
-                            att.copy(localPath = copyPath, sizeBytes = copyFile.length(), readingStatus = ReadingStatus.SUCCESS)
-                        } else {
-                            att.copy(readingStatus = ReadingStatus.FAILED, errorMessage = "无法读取该图片")
-                        }
-                    } else {
-                        val (localPath, copySize) = ChatAttachmentStore.saveAttachmentCopy(getApplication(), att.uri)
-                        att.copy(localPath = localPath, sizeBytes = if (att.sizeBytes <= 0) copySize else att.sizeBytes)
-                    }
-                } catch (e: Exception) {
-                    att.copy(readingStatus = ReadingStatus.FAILED, errorMessage = "保存本地副本失败：${e.message}")
-                }
-                val extracted = if (updated.category.readable && updated.readingStatus != ReadingStatus.FAILED && !updated.isImage) {
-                    ChatAttachmentExtractor.extract(getApplication(), updated)
-                } else updated
-                update { s ->
-                    s.copy(
-                        attachments = s.attachments.map { if (it.id == att.id) extracted else it },
-                        images = if (extracted.isImage && extracted.localPath != null) {
-                            s.images.map { img -> if (img.uri == extracted.uri) img.copy(localPath = extracted.localPath) else img }
-                        } else s.images
+        if (addedBatch.isEmpty()) return
+        addedBatch.forEach { initialAtt ->
+            val job = viewModelScope.async(Dispatchers.IO) {
+                try {
+                    val uri = ChatAttachmentStore.parseUri(initialAtt.uri)
+                    val (resolvedName, resolvedSize, resolvedMime) = runCatching {
+                        ChatAttachmentStore.resolveMetadata(getApplication(), uri)
+                    }.getOrDefault(Triple(initialAtt.name, initialAtt.sizeBytes, initialAtt.mimeType))
+                    val finalExt = resolvedName.substringAfterLast('.', initialAtt.extension)
+                    val finalCategory = resolveAttachmentCategoryForInput(finalExt, resolvedMime, forceImage || initialAtt.isImage)
+                    val att = initialAtt.copy(
+                        name = resolvedName.ifBlank { initialAtt.name },
+                        extension = finalExt,
+                        mimeType = resolvedMime.ifBlank { initialAtt.mimeType },
+                        sizeBytes = if (resolvedSize > 0L) resolvedSize else initialAtt.sizeBytes,
+                        category = finalCategory
                     )
+                    val updated = try {
+                        if (att.isImage) {
+                            val copyPath = ChatImageStore.saveReadableCopy(getApplication(), att.uri)
+                            val copyFile = java.io.File(copyPath)
+                            if (copyFile.exists() && copyFile.length() > 0 && ChatImageStore.isLocalOwnedCopy(getApplication(), copyPath)) {
+                                att.copy(localPath = copyPath, sizeBytes = copyFile.length(), readingStatus = ReadingStatus.SUCCESS, errorMessage = null)
+                            } else {
+                                att.copy(readingStatus = ReadingStatus.FAILED, errorMessage = "无法读取该图片")
+                            }
+                        } else {
+                            val (localPath, copySize) = ChatAttachmentStore.saveAttachmentCopy(getApplication(), att.uri)
+                            att.copy(localPath = localPath, sizeBytes = if (att.sizeBytes <= 0) copySize else att.sizeBytes)
+                        }
+                    } catch (e: Exception) {
+                        att.copy(readingStatus = ReadingStatus.FAILED, errorMessage = "保存本地副本失败：${e.message}")
+                    }
+                    val extracted = if (updated.category.readable && updated.readingStatus != ReadingStatus.FAILED && !updated.isImage) {
+                        ChatAttachmentExtractor.extract(getApplication(), updated)
+                    } else updated
+                    update { s ->
+                        val nextAttachments = s.attachments.map { if (it.id == initialAtt.id) extracted else it }
+                        val nextImages = if (extracted.isImage) {
+                            val hasEntry = s.images.any { img -> img.uri == extracted.uri }
+                            if (hasEntry) {
+                                s.images.map { img ->
+                                    if (img.uri == extracted.uri && extracted.localPath != null) img.copy(localPath = extracted.localPath) else img
+                                }
+                            } else if (nextAttachments.any { it.id == extracted.id }) {
+                                s.images + DraftImage(extracted.uri, forReply = extracted.forReply, localPath = extracted.localPath)
+                            } else s.images
+                        } else s.images
+                        s.copy(attachments = nextAttachments, images = nextImages)
+                    }
+                    extracted
+                } finally {
+                    attachmentPrepJobs.remove(initialAtt.id)
                 }
             }
+            attachmentPrepJobs[initialAtt.id] = job
         }
     }
 
@@ -2842,7 +2917,7 @@ class AtlasModel(app:Application):AndroidViewModel(app) {
             } else {
                 Uri.fromFile(photoFile)
             }
-            addAttachments(listOf(targetUri))
+            addAttachments(listOf(targetUri), forceImage = true)
         }
     }
 
@@ -2862,7 +2937,7 @@ class AtlasModel(app:Application):AndroidViewModel(app) {
 
     fun addImages(uris: List<Uri>) {
         if (uris.isEmpty()) return
-        addAttachments(uris)
+        addAttachments(uris, forceImage = true)
     }
 
     private suspend fun readImages(

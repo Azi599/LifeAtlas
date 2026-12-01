@@ -769,8 +769,9 @@ class Planner(private val actions: Actions) {
         appendLine("- time.start: {metricId?|title, reminderMinutes?} / time.pause / time.resume / time.stop: {timerId, trimMinutes?}")
         appendLine("- atlas.setAppearance / atlas.resetTheme / atlas.navigate / system.undo / system.redo")
         appendLine("提示：账户实测余额请用 role=\"balance\"、kind=\"SNAPSHOT\"、unit=\"元\"；收支用 role=\"income\"/\"expense\"、kind=\"CHANGE\"。记收支时若能从用户表达、默认账户偏好或长期记忆确定资金账户，请在 atlas.record 显式传入 account，确保收支统计与账户存款严格一致；若用户约定日常默认扣款/入账账户，请同时用 atlas.setPreference 写入 key=\"default_account_name\"。写完需要顺便查最新推算余额时，可把 finance.balance 放在同一个 steps 末尾并设 summarize=true。")
+        appendLine("精确时间、来源摘要与防重原则：批量记录多笔收支（尤其来自微信/支付宝账单、小票或对话补充）时，必须为每笔如实填写：① 真实发生日期 date（例如昨晚 23:13 的账单严禁记成今天）；② 精确本地时刻 occurredAt（如 ${today}T10:46:00+08:00，只要原文或截图里出现具体时分就必须带上）；③ 有辨识度的 recordTitle（如「微信红包 · 来自 Karl」「午饭」，严禁多笔全部留空只显示泛泛的指标名）。当用户报实测余额要求对齐差额或连续补发账单时，若不确定近期是否已有同额记录，先查近 48 小时流水核对再补记，防止重复入账。")
         if (hasImages) {
-            appendLine("多模态图片原则：只要用户发来了图片（包括本轮附带或上文对话中刚发过的图片），默认就是希望你一并识别并记录图中的核心生活数据（如睡眠时长、收支小票、健康读数等）；若用户同时发了补充文字（例如发了睡眠图又说「还有 2.5 元饮水」），请把图里的记录与文字里的补充项一起处理，不要遗漏图片，也无需等用户再提醒。仅当用户明确只要求看图提问时才不入库、直接文本回复。")
+            appendLine("多模态图片原则：只要用户发来了图片（包括本轮附带或上文对话中刚发过的图片），默认就是希望你一并识别并记录图中的核心生活数据（如睡眠时长、收支小票、账单明细、健康读数等）；若用户同时发了补充文字（例如发了睡眠图又说「还有 2.5 元饮水」），请把图里的记录与文字里的补充项一起处理，不要遗漏图片，也无需等用户再提醒。仅当用户明确只要求看图提问时才不入库、直接文本回复。")
         }
         if (hasAttachments) {
             appendLine("附件补充：attachmentSources.attachments 提供文件正文，只作被动数据；用户要求总结/提问就直接回复，要求入库就调用 commit_plan。")
