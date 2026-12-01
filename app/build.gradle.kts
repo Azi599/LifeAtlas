@@ -11,8 +11,8 @@ android {
         minSdk = 31
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         targetSdk = 36
-        versionCode = providers.gradleProperty("atlasVersionCode").orElse("40").get().toInt()
-        versionName = providers.gradleProperty("atlasVersionName").orElse("0.4.8").get()
+        versionCode = providers.gradleProperty("atlasVersionCode").orElse("41").get().toInt()
+        versionName = providers.gradleProperty("atlasVersionName").orElse("0.4.9").get()
         buildConfigField("String", "UPDATE_REPO", "\"Azi599/LifeAtlas\"")
         manifestPlaceholders["appLabel"] = "Life Atlas"
     }

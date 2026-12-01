@@ -1567,6 +1567,48 @@ class AtlasModel(app:Application):AndroidViewModel(app) {
         return submitInput(description, null, picUris, description)
     }
 
+    /**
+     * 计划页「一键发图/拍照交给 AI 验货打卡」直达发送：
+     * - 空闲时直接将选中的 1~N 张截图连同语义验货指令提交给 AI，不误清空、不混入首页未发送的草稿与附件；
+     * - 若当前 AI 正在忙或处于追问待回复状态，则先安全放进首页草稿并提示用户，绝不丢图。
+     */
+    fun submitPlanProofImages(plan: AtlasPlan, uris: List<Uri>): Job? {
+        val uniqueUris = uris.map { it.toString().trim() }.filter(String::isNotBlank).distinct()
+        if (uniqueUris.isEmpty()) return null
+        val prompt = buildPlanProofPrompt(plan)
+        val current = state.value
+        if (current.busy || current.pending != null) {
+            addAttachments(uris, forceImage = true)
+            if (current.pending == null && current.draft.isBlank()) {
+                saveDraft(prompt)
+            }
+            reportNotice("已带入「${plan.title}」验货图片，当前回复完成后点击发送即可")
+            return null
+        }
+        val directAttachments = uniqueUris.map { uriStr ->
+            val parsed = ChatAttachmentStore.parseUri(uriStr)
+            val rawName = parsed.lastPathSegment?.substringAfterLast('/')?.takeIf(String::isNotBlank)
+                ?: "验货截图_${(uriStr.hashCode() and 0xFFFF)}.jpg"
+            val safeName = ChatAttachmentStore.sanitizeFileName(rawName)
+            val ext = safeName.substringAfterLast('.', "").ifBlank { "jpg" }
+            ChatAttachment(
+                uri = uriStr,
+                name = safeName,
+                extension = ext,
+                mimeType = "image/jpeg",
+                category = AttachmentCategory.IMAGE,
+                forReply = false
+            )
+        }
+        return submitInput(
+            input = prompt,
+            task = null,
+            pictureUris = uniqueUris,
+            imageDescription = prompt,
+            explicitAttachments = directAttachments
+        )
+    }
+
     fun setQuickRecordEnabled(enabled: Boolean) {
         actions.single(
             "atlas.setQuickRecord",
@@ -1915,11 +1957,14 @@ class AtlasModel(app:Application):AndroidViewModel(app) {
     private fun submitInput(
         input:String, task:JSONObject?, pictureUris: List<String> = task?.imageUris().orEmpty(),
         imageDescription: String = task?.s("imageDescription").orEmpty(), replyImageCount: Int = 0,
-        retrying: Boolean = false, retryAttachmentIds: Set<String> = emptySet()
+        retrying: Boolean = false, retryAttachmentIds: Set<String> = emptySet(),
+        explicitAttachments: List<ChatAttachment>? = null
     ): Job? {
         val includePrior = task != null || retrying
         val priorPending = task ?: state.value.pending.takeIf { retrying }
-        val currentDraftAttachments = if (retrying && retryAttachmentIds.isNotEmpty()) {
+        val currentDraftAttachments = if (explicitAttachments != null) {
+            explicitAttachments
+        } else if (retrying && retryAttachmentIds.isNotEmpty()) {
             val fromState = state.value.attachments.filter { it.id in retryAttachmentIds }
             val fromPending = jsonArrayAttachments(priorPending?.optJSONArray("retryAttachments"))
                 .filter { it.id in retryAttachmentIds }
@@ -1957,12 +2002,16 @@ class AtlasModel(app:Application):AndroidViewModel(app) {
             lastSubmittedKey = dedupKey
             lastSubmittedAtMs = nowMs
         }
-        val snapshotImages = state.value.images
-        val snapshotAttachments = state.value.attachments
+        val snapshotImages = if (explicitAttachments != null) {
+            explicitAttachments.filter { it.isImage }.map { DraftImage(it.uri, localPath = it.localPath) }
+        } else state.value.images
+        val snapshotAttachments = explicitAttachments ?: state.value.attachments
         val submittedUriSet = pictureUris.toSet()
         val submittedAttIds = currentDraftAttachments.map { it.id }.toSet()
-        // 发送瞬间立即清空底部输入框的文字、图片与附件，避免请求期间草稿残留在输入栏
-        if (task != null) {
+        // 发送瞬间立即清空底部输入框的文字、图片与附件（直达显式提交不触碰首页原有草稿）
+        if (explicitAttachments != null) {
+            // 保留首页原本未发完的文字草稿和附件，零副作用
+        } else if (task != null) {
             update { prev ->
                 prev.copy(
                     reply = "",

@@ -130,4 +130,43 @@ class DeviceReviewFixesUnitTest {
         }
         assertEquals("依据记录 · 共 25 条", buildQueryRecordsDisclosureLabel(queryMore))
     }
+
+    @Test
+    fun planPhotoProofDetectionAndPromptCoverCriteriaAndPlainPlans() {
+        val screenshotPlan = AtlasPlan(
+            id = "p_sleep",
+            title = "每天睡眠7小时",
+            note = "需截图",
+            kind = PlanKind.DAILY
+        )
+        val photoTitlePlan = AtlasPlan(
+            id = "p_meal",
+            title = "晚饭拍照打卡",
+            note = "",
+            kind = PlanKind.DAILY
+        )
+        val plainPlan = AtlasPlan(
+            id = "p_walk",
+            title = "每天散步 20 分钟",
+            note = "饭后走走即可",
+            kind = PlanKind.DAILY
+        )
+
+        assertTrue(planRequiresPhotoProof(screenshotPlan))
+        assertTrue(planRequiresPhotoProof(photoTitlePlan))
+        assertFalse(planRequiresPhotoProof(plainPlan))
+
+        val promptWithCriteria = buildPlanProofPrompt(screenshotPlan)
+        assertTrue(promptWithCriteria.contains("每天睡眠7小时"))
+        assertTrue(promptWithCriteria.contains("验收条件：需截图"))
+        assertTrue(promptWithCriteria.contains("打卡加星辉"))
+
+        val promptPlain = buildPlanProofPrompt(plainPlan)
+        assertTrue(promptPlain.contains("每天散步 20 分钟"))
+        assertTrue(promptPlain.contains("验收条件：饭后走走即可"))
+
+        val promptNoNote = buildPlanProofPrompt(photoTitlePlan)
+        assertTrue(promptNoNote.contains("晚饭拍照打卡"))
+        assertFalse(promptNoNote.contains("验收条件："))
+    }
 }

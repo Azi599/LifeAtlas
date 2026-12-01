@@ -55,6 +55,7 @@ internal fun LazyListScope.planModeItems(
     onExpandPlan: (String?) -> Unit,
     celebratingPlanId: String?,
     onTogglePlan: (String) -> Unit,
+    onVerifyPlanWithPhoto: (AtlasPlan, Boolean) -> Unit = { _, _ -> },
     onFailPlan: (String) -> Unit,
     onMakeupFailed: (String, String) -> Unit,
     onExcuseFailed: (String, String) -> Unit,
@@ -169,6 +170,7 @@ internal fun LazyListScope.planModeItems(
                             busy = busy,
                             onExpand = { onExpandPlan(if (expandedPlanId == plan.id) null else plan.id) },
                             onToggle = { onTogglePlan(plan.id) },
+                            onVerifyWithPhoto = { useCamera -> onVerifyPlanWithPhoto(plan, useCamera) },
                             onFail = { onFailPlan(plan.id) },
                             onFreeze = { until -> onFreezePlan(plan.id, until) },
                             onEdit = { onEditPlan(plan) },
@@ -189,6 +191,7 @@ internal fun LazyListScope.planModeItems(
                             busy = busy,
                             onExpand = { onExpandPlan(if (expandedPlanId == plan.id) null else plan.id) },
                             onToggle = { onTogglePlan(plan.id) },
+                            onVerifyWithPhoto = { useCamera -> onVerifyPlanWithPhoto(plan, useCamera) },
                             onFail = { onFailPlan(plan.id) },
                             onFreeze = { until -> onFreezePlan(plan.id, until) },
                             onEdit = { onEditPlan(plan) },
@@ -209,6 +212,7 @@ internal fun LazyListScope.planModeItems(
                             busy = busy,
                             onExpand = { onExpandPlan(if (expandedPlanId == plan.id) null else plan.id) },
                             onToggle = { onTogglePlan(plan.id) },
+                            onVerifyWithPhoto = { useCamera -> onVerifyPlanWithPhoto(plan, useCamera) },
                             onFail = { onFailPlan(plan.id) },
                             onFreeze = { until -> onFreezePlan(plan.id, until) },
                             onEdit = { onEditPlan(plan) },
@@ -601,6 +605,7 @@ private fun PlanItemCard(
     busy: Boolean,
     onExpand: () -> Unit,
     onToggle: () -> Unit,
+    onVerifyWithPhoto: (Boolean) -> Unit,
     onFail: () -> Unit,
     onFreeze: (String) -> Unit,
     onEdit: () -> Unit,
@@ -615,6 +620,8 @@ private fun PlanItemCard(
     val weeklyCount = remember(plan, today) { PlanEngine.weeklyCountForDate(plan, today) }
     val streak = remember(plan, today) { PlanEngine.currentStreak(plan, today) }
     val alarmClock = linkedReminder?.takeIf { it.optInt("enabled", 1) == 1 }?.s("local_time")?.take(5).orEmpty()
+    val requiresPhoto = remember(plan.note, plan.title) { planRequiresPhotoProof(plan) }
+    var photoProofDialogOpen by remember(plan.id) { mutableStateOf(false) }
 
     val metaLine = remember(plan, today, weeklyCount, streak, frozen, alarmClock) {
         listOfNotNull(
@@ -649,7 +656,14 @@ private fun PlanItemCard(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = LocalIndication.current,
                             role = Role.Checkbox,
-                            onClick = { haptics(); onToggle() }
+                            onClick = {
+                                haptics()
+                                if (!done && requiresPhoto) {
+                                    photoProofDialogOpen = true
+                                } else {
+                                    onToggle()
+                                }
+                            }
                         )
                         .testTag("plan-check-${plan.id}"),
                     contentAlignment = Alignment.Center
@@ -748,6 +762,14 @@ private fun PlanItemCard(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            if (!done) {
+                                TextButton(
+                                    enabled = !busy,
+                                    onClick = { haptics(); onVerifyWithPhoto(false) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                    modifier = Modifier.testTag("plan-verify-photo-${plan.id}")
+                                ) { Text("发图验货") }
+                            }
                             if (!failed) {
                                 TextButton(
                                     enabled = !busy,
@@ -788,6 +810,63 @@ private fun PlanItemCard(
                 }
             }
         }
+    }
+
+    if (photoProofDialogOpen) {
+        AlertDialog(
+            onDismissRequest = { photoProofDialogOpen = false },
+            shape = MaterialTheme.shapes.large,
+            containerColor = colors.surface,
+            title = { Text(plan.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (plan.note.isNotBlank()) {
+                        Text(
+                            "验收条件：${plan.note}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.onSurfaceVariant
+                        )
+                    }
+                    Button(
+                        enabled = !busy,
+                        onClick = {
+                            photoProofDialogOpen = false
+                            onVerifyWithPhoto(false)
+                        },
+                        modifier = Modifier.fillMaxWidth().testTag("plan-proof-pick-${plan.id}")
+                    ) {
+                        AtlasGlyph(AtlasSymbol.Photo, colors.onPrimary, size = 16.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("选截图交给 AI 验货")
+                    }
+                    OutlinedButton(
+                        enabled = !busy,
+                        onClick = {
+                            photoProofDialogOpen = false
+                            onVerifyWithPhoto(true)
+                        },
+                        modifier = Modifier.fillMaxWidth().testTag("plan-proof-camera-${plan.id}")
+                    ) {
+                        AtlasGlyph(AtlasSymbol.Camera, colors.primary, size = 16.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("拍照交给 AI 验货")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !busy,
+                    onClick = {
+                        photoProofDialogOpen = false
+                        onToggle()
+                    },
+                    modifier = Modifier.testTag("plan-proof-manual-${plan.id}")
+                ) { Text("直接手动打卡") }
+            },
+            dismissButton = {
+                TextButton(onClick = { photoProofDialogOpen = false }) { Text("取消") }
+            }
+        )
     }
 }
 

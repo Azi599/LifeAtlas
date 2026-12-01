@@ -2,7 +2,7 @@
 
 更新于 2026-12-01。源码位于 `C:\Users\lala\Documents\Codex\2026-11-13\https-chatgpt-com-share-6af655f8-a764\work\LifeAtlas`（分支 `build/verify-android`），构建缓存、测试产物与安装包位于 D 盘。架构设计、数据底层、Agent 引擎、视觉与交互全部围绕「原生自由 Agent + 简洁优雅体验」统一迭代。
 
-> **发版硬性规范**：每次发版必须以 `:app:assembleStandaloneRelease`（R8 代码压缩 + 资源缩减 + `isDebuggable = false` + ART Baseline Profile）产出规范命名的 APK（`D:\ai-projects\LifeAtlas\outputs\LifeAtlas-v<ver>-c<code>.apk`），同步递增 `gradle.properties` 中的 `atlasVersionCode`（+1）与 `atlasVersionName`（及 `app/build.gradle.kts` 默认值），经 `aapt2 dump badging`（核验包名 `com.lifeatlas.app.newhost.test` 且无 `application-debuggable`）与 `apksigner verify`（锁定签名指纹不变）验收通过，完成 Git commit + 同名 tag 后，再通过 `Publish-GitHubRelease.ps1` 推送含详尽 Markdown 日志的 GitHub Release。当前正式版本：**`versionCode = 40` / `versionName = 0.4.8`**（`4.59 MB` 真 Release 包）。
+> **发版硬性规范**：每次发版必须以 `:app:assembleStandaloneRelease`（R8 代码压缩 + 资源缩减 + `isDebuggable = false` + ART Baseline Profile）产出规范命名的 APK（`D:\ai-projects\LifeAtlas\outputs\LifeAtlas-v<ver>-c<code>.apk`），同步递增 `gradle.properties` 中的 `atlasVersionCode`（+1）与 `atlasVersionName`（及 `app/build.gradle.kts` 默认值），经 `aapt2 dump badging`（核验包名 `com.lifeatlas.app.newhost.test` 且无 `application-debuggable`）与 `apksigner verify`（锁定签名指纹不变）验收通过，完成 Git commit + 同名 tag 后，再通过 `Publish-GitHubRelease.ps1` 推送含详尽 Markdown 日志的 GitHub Release。当前正式版本：**`versionCode = 41` / `versionName = 0.4.9`**（`4.59 MB` 真 Release 包）。
 
 ## 防复发工程铁律（2026-11-27 沉淀，2026-11-29 扩充，后续每次改动必检）
 
@@ -15,6 +15,12 @@
 7. **真 Release 交付 + Git 版本化 + 运行时数据自检**：禁止以可调试 `debug` 包作为正式交付，统一走 `release`（保留 `.test` 后缀与锁定证书、关闭 `isDebuggable`、开启 R8 与 `proguard-rules.pro` 保护枚举/Serializable/ViewModel）；每次发版先完成 Git 提交与打标；应用启动自动运行 `DataIntegrityChecker` 四项一致性核对。
 
 ## 最新实现概览（2026-12-01）
+
+### 0000000000. 计划「需截图」一键发图/拍照直达 AI 验货打卡快道（`0.4.9 / c41` 已发布 GitHub Release）
+- **计划页零摩擦直达验货闭环（`PlanModeEngine.kt` / `PlanModeUi.kt` / `MainActivity.kt` / `AtlasModel.kt`）**：
+  - 新增 `planRequiresPhotoProof` 与 `buildPlanProofPrompt`：自动识别验收条件或标题中要求「截图 / 照片 / 拍照 / 凭证」的未完成计划；
+  - 点击这类未完成计划的打卡圆圈时，弹出极简单层确认弹窗，支持一键 **「选截图交给 AI 验货」**（多图相册直选）或 **「拍照交给 AI 验货」**，同时保留「直接手动打卡」退路；所有未完成计划展开栏同步提供「发图验货」轻文字入口；
+  - 选图/拍照完成后自动切回首页对话流并通过 `AtlasModel.submitPlanProofImages`（独立 `explicitAttachments` 通道）直接提交全部截图与自然中文验货指令，不混入、不误清首页原本未发完的文字草稿或附件；若当前 AI 忙则自动暂存至草稿防丢图；JVM 单测增至 **141/141** 全绿。
 
 ### 000000000. 真机使用深度体检专项修复：根治多图丢图、折叠冗余依据卡、余额卡去重与精准记账（`0.4.8 / c40` 已发布 GitHub Release）
 - **彻底根治多图发送丢失第二张图（`AtlasModel.kt` / `ChatImageStore.kt` / `MainActivity.kt`）**：
@@ -176,5 +182,5 @@
 
 | 类型 | 路径 | 大小（字节） | 版本 | 修改时间 | SHA-256 |
 | --- | --- | --- | --- | --- | --- |
-| **最新正式交付包（已同步 GitHub Release `v0.4.8-c40`，真 Release R8 + ART Baseline Profile）** | `D:\ai-projects\LifeAtlas\outputs\LifeAtlas-v0.4.8-c40.apk` | `4,814,564`（4.59 MB） | `0.4.8 (c40)` | `2026-12-01` | `0aa678d5577e870e767ceb3c626871785d0928803ae054e84cab8d213d5b64d4` |
-| **构建产物包（与正式包同源一致）** | `D:\ai-projects\LifeAtlas\build\app\outputs\apk\standalone\release\app-standalone-release.apk` | `4,814,564`（4.59 MB） | `0.4.8 (c40)` | `2026-12-01` | `0aa678d5577e870e767ceb3c626871785d0928803ae054e84cab8d213d5b64d4` |
+| **最新正式交付包（已同步 GitHub Release `v0.4.9-c41`，真 Release R8 + ART Baseline Profile）** | `D:\ai-projects\LifeAtlas\outputs\LifeAtlas-v0.4.9-c41.apk` | `4,814,564`（4.59 MB） | `0.4.9 (c41)` | `2026-12-01` | `2b6776c9a7a5d0033605e303a0e613637af6f974a2c09a103673c69d2b198590` |
+| **构建产物包（与正式包同源一致）** | `D:\ai-projects\LifeAtlas\build\app\outputs\apk\standalone\release\app-standalone-release.apk` | `4,814,564`（4.59 MB） | `0.4.9 (c41)` | `2026-12-01` | `2b6776c9a7a5d0033605e303a0e613637af6f974a2c09a103673c69d2b198590` |

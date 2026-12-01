@@ -1156,3 +1156,30 @@ internal object PlanEngine {
         return recorded?.let { -it.delta } ?: fallbackPenalty.coerceAtLeast(0)
     }
 }
+
+private val PHOTO_PROOF_KEYWORDS = listOf(
+    "截图", "截屏", "照片", "拍照", "图片", "传图", "晒图", "发图", "凭证", "screenshot", "photo"
+)
+
+/**
+ * 判断计划验收条件或标题是否明确需要图片/截图凭证，
+ * 用于在计划页点击圆圈时提供「选图/拍照交给 AI 验货打卡」一键直达快道。
+ */
+internal fun planRequiresPhotoProof(plan: AtlasPlan): Boolean {
+    val combined = "${plan.note} ${plan.title}".lowercase()
+    return PHOTO_PROOF_KEYWORDS.any { combined.contains(it) }
+}
+
+/**
+ * 构造发送给 AI 验货打卡的自然中文指令：明确指明目标计划、验收条件，
+ * 并提醒如截图内包含其他生活数据（如睡眠、收支）一并落库。
+ */
+internal fun buildPlanProofPrompt(plan: AtlasPlan): String {
+    val title = plan.title.trim()
+    val criteria = plan.note.trim()
+    return if (criteria.isNotBlank()) {
+        "请根据截图核验我今天的计划「$title」（验收条件：$criteria），如已达标请直接帮我打卡加星辉；如果截图里还有其他生活数据也请一并记录。"
+    } else {
+        "请根据截图核验我今天的计划「$title」，如已达标请直接帮我打卡加星辉；如果截图里还有其他生活数据也请一并记录。"
+    }
+}

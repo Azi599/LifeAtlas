@@ -61,28 +61,47 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 data class SharedContentPayload(val token: Int, val text: String?, val imageUris: List<Uri>)
+data class PlanPhotoProofPayload(val token: Int, val plan: AtlasPlan, val imageUris: List<Uri>)
 
 class MainActivity:ComponentActivity() {
     private lateinit var vm:AtlasModel
     private var csv=false
     private var errorExport=false
     private var pendingCameraPath: String? = null
+    private var pendingProofPlan: AtlasPlan? = null
     private var notificationToken = 0
     private var shareToken = 0
+    private var proofToken = 0
     private var notificationDestination by mutableStateOf<String?>(null)
     private var widgetAction by mutableStateOf<String?>(null)
     private var sharedPayload by mutableStateOf<SharedContentPayload?>(null)
+    private var planProofPayload by mutableStateOf<PlanPhotoProofPayload?>(null)
     private var csvUri by mutableStateOf<Uri?>(null)
     private val export=registerForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")){it?.let{if(errorExport)vm.exportErrors(it) else vm.export(it,csv)}}
     private val exportArchive=registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")){it?.let{vm.exportFullArchive(it)}}
     private val csvPicker=registerForActivityResult(ActivityResultContracts.OpenDocument()){csvUri=it}
     private val restore=registerForActivityResult(ActivityResultContracts.OpenDocument()){it?.let{vm.restore(it)}}
     private val image = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { vm.addImages(it) }
+    private val planProofImagePicker = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris ->
+        val plan = pendingProofPlan
+        pendingProofPlan = null
+        if (plan != null && uris.isNotEmpty()) {
+            planProofPayload = PlanPhotoProofPayload(++proofToken, plan, uris)
+        }
+    }
     private val takePicture = registerForActivityResult(ActivityResultContracts.TakePicture()) { success ->
         val path = pendingCameraPath
+        val proofPlan = pendingProofPlan
         pendingCameraPath = null
+        pendingProofPlan = null
         when (val outcome = CameraCaptureAdapter.resolveCameraResult(success, path)) {
-            is CameraResultOutcome.Captured -> vm.addCapturedPhoto(outcome.file)
+            is CameraResultOutcome.Captured -> {
+                if (proofPlan != null) {
+                    planProofPayload = PlanPhotoProofPayload(++proofToken, proofPlan, listOf(Uri.fromFile(outcome.file)))
+                } else {
+                    vm.addCapturedPhoto(outcome.file)
+                }
+            }
             CameraResultOutcome.Cancelled -> Unit
             is CameraResultOutcome.Failed -> vm.reportNotice(outcome.reason)
         }
@@ -92,6 +111,15 @@ class MainActivity:ComponentActivity() {
     }
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { vm.syncReminders() }
 
+    private fun launchPlanPhotoProof(plan: AtlasPlan, useCamera: Boolean) {
+        pendingProofPlan = plan
+        if (useCamera) {
+            launchCamera()
+        } else {
+            planProofImagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        }
+    }
+
     private fun launchCamera() {
         when (val outcome = CameraCaptureAdapter.prepareCameraCapture(this)) {
             is CameraLaunchOutcome.Ready -> {
@@ -100,11 +128,15 @@ class MainActivity:ComponentActivity() {
                     takePicture.launch(outcome.capture.contentUri)
                 } catch (_: Exception) {
                     pendingCameraPath = null
+                    pendingProofPlan = null
                     runCatching { java.io.File(outcome.capture.filePath).delete() }
                     vm.reportNotice("暂时无法打开相机")
                 }
             }
-            is CameraLaunchOutcome.Unavailable -> vm.reportNotice(outcome.reason)
+            is CameraLaunchOutcome.Unavailable -> {
+                pendingProofPlan = null
+                vm.reportNotice(outcome.reason)
+            }
         }
     }
 
@@ -257,7 +289,10 @@ class MainActivity:ComponentActivity() {
                     widgetAction=widgetAction,
                     onWidgetActionHandled={widgetAction=null},
                     sharedPayload=sharedPayload,
-                    onSharedPayloadHandled={sharedPayload=null}
+                    onSharedPayloadHandled={sharedPayload=null},
+                    onVerifyPlanWithPhoto=::launchPlanPhotoProof,
+                    planProofPayload=planProofPayload,
+                    onPlanProofHandled={planProofPayload=null}
                 )
                 csvUri?.let{uri->val state by vm.ui.collectAsState();CsvImportDialog(state.objects,onDismiss={csvUri=null},onImport={metric,value,date->vm.importCsv(uri,metric,value,date);csvUri=null})}
             }
@@ -283,7 +318,9 @@ class MainActivity:ComponentActivity() {
     onImage:()->Unit,onReminderPermission:()->Unit,
     notificationDestination:String?=null,onDestinationOpened:()->Unit={},onPickFiles:()->Unit={},onTakePhoto:()->Unit={},
     widgetAction: String? = null, onWidgetActionHandled: () -> Unit = {},
-    sharedPayload: SharedContentPayload? = null, onSharedPayloadHandled: () -> Unit = {}) {
+    sharedPayload: SharedContentPayload? = null, onSharedPayloadHandled: () -> Unit = {},
+    onVerifyPlanWithPhoto: (AtlasPlan, Boolean) -> Unit = { _, _ -> },
+    planProofPayload: PlanPhotoProofPayload? = null, onPlanProofHandled: () -> Unit = {}) {
     val state by vm.ui.collectAsState()
     val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     var settingsPanel by rememberSaveable { mutableStateOf("") }
@@ -773,6 +810,20 @@ class MainActivity:ComponentActivity() {
         }
     }
     var wasWorkspaceAtBottom by remember { mutableStateOf(true) }
+    LaunchedEffect(planProofPayload?.token) {
+        val payload = planProofPayload ?: return@LaunchedEffect
+        hideKeyboard()
+        page = "workspace"
+        selected = null
+        settingsPanel = ""
+        analyzedEvent = null
+        sourceRequest = null
+        activeReportId = null
+        focusTimerId = null
+        wasWorkspaceAtBottom = true
+        vm.submitPlanProofImages(payload.plan, payload.imageUris)
+        onPlanProofHandled()
+    }
     LaunchedEffect(page, isWorkspaceNearBottom, workspaceListState.isScrollInProgress, state.homeTurns.size) {
         if (page == "workspace" && (state.homeTurns.isNotEmpty() || state.homeRequest != null)) {
             if (workspaceListState.isScrollInProgress || isWorkspaceNearBottom) {
@@ -1435,6 +1486,7 @@ class MainActivity:ComponentActivity() {
                             celebratingPlanId = celebrated
                         }
                     },
+                    onVerifyPlanWithPhoto = onVerifyPlanWithPhoto,
                     onFailPlan = { pid -> vm.markPlanFailed(pid) },
                     onMakeupFailed = { pid, pk ->
                         vm.makeupFailedPlan(pid, pk)
