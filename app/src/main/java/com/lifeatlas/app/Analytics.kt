@@ -11,12 +11,14 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -1207,9 +1209,8 @@ private fun CashflowSummary(cash: JSONObject) {
 
 @Composable
 internal fun TimeRangeControl(period: String, anchor: LocalDate, from: LocalDate, to: LocalDate, onSelect: (LocalDate) -> Unit) {
-    val context = LocalContext.current
-    var pickMonth by rememberSaveable { mutableStateOf(false) }
-    val rangeDate = java.time.format.DateTimeFormatter.ofPattern("M月d日")
+    var pickerOpen by rememberSaveable { mutableStateOf(false) }
+    val rangeDate = remember { java.time.format.DateTimeFormatter.ofPattern("M月d日") }
     val title = when (period) {
         "年" -> "${anchor.year} 年"
         "月" -> monthTitle(YearMonth.from(anchor))
@@ -1231,16 +1232,48 @@ internal fun TimeRangeControl(period: String, anchor: LocalDate, from: LocalDate
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(2.dp)) {
         AtlasIconButton(AtlasSymbol.Back, "上一$period", { shift(-1) })
-        AtlasControl(title, AtlasSymbol.Calendar, onClick = {
-            if (period == "月") pickMonth = true
-            else pickDate(context, anchor.toString()) { onSelect(LocalDate.parse(it)) }
-        }, modifier = Modifier.weight(1f))
+        AtlasControl(
+            title = title,
+            icon = AtlasSymbol.Calendar,
+            onClick = { pickerOpen = true },
+            modifier = Modifier.weight(1f).testTag("time-range-picker-$period")
+        )
         AtlasIconButton(AtlasSymbol.Next, "下一$period", { shift(1) })
     }
-    if (pickMonth && period == "月") {
-        MonthChoiceDialog(YearMonth.from(anchor), onDismiss = { pickMonth = false }) {
-            pickMonth = false
-            onSelect(it.atDay(1))
+    if (pickerOpen) {
+        when (period) {
+            "年" -> YearChoiceDialog(
+                selectedYear = anchor.year,
+                onDismiss = { pickerOpen = false },
+                onSelect = { year ->
+                    pickerOpen = false
+                    onSelect(LocalDate.of(year, 1, 1))
+                }
+            )
+            "月" -> MonthChoiceDialog(
+                month = YearMonth.from(anchor),
+                onDismiss = { pickerOpen = false },
+                onSelect = { ym ->
+                    pickerOpen = false
+                    onSelect(ym.atDay(1))
+                }
+            )
+            "周" -> WeekChoiceDialog(
+                selectedAnchor = anchor,
+                onDismiss = { pickerOpen = false },
+                onSelect = { weekMonday ->
+                    pickerOpen = false
+                    onSelect(weekMonday)
+                }
+            )
+            else -> DayChoiceDialog(
+                selectedDate = anchor,
+                onDismiss = { pickerOpen = false },
+                onSelect = { day ->
+                    pickerOpen = false
+                    onSelect(day)
+                }
+            )
         }
     }
 }
@@ -1259,33 +1292,334 @@ internal fun formatDuration(seconds: BigDecimal): String {
 
 private fun monthTitle(month: YearMonth) = "${month.year} 年 ${month.monthValue} 月"
 
+private val WEEKDAY_HEADERS = listOf("一", "二", "三", "四", "五", "六", "日")
+
 @Composable
-private fun MonthChoiceDialog(month: YearMonth, onDismiss: () -> Unit, onSelect: (YearMonth) -> Unit) {
-    var year by rememberSaveable(month.year) { mutableIntStateOf(month.year) }
+internal fun DayChoiceDialog(
+    selectedDate: LocalDate,
+    onDismiss: () -> Unit,
+    onSelect: (LocalDate) -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    val today = remember { LocalDate.now() }
+    var visibleMonth by remember(selectedDate) { mutableStateOf(YearMonth.from(selectedDate)) }
+    val weeks = remember(visibleMonth) { weeksInMonthGrid(visibleMonth) }
+
     AlertDialog(
-        onDismissRequest = onDismiss, title = { Text("选择月份") },
+        onDismissRequest = onDismiss,
+        shape = MaterialTheme.shapes.large,
+        containerColor = colors.surface,
+        title = { Text("选择日期") },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    AtlasIconButton(AtlasSymbol.Back, "上一年", { year-- }, enabled = year > 1)
-                    Text("$year 年", Modifier.weight(1f), textAlign = TextAlign.Center)
-                    AtlasIconButton(AtlasSymbol.Next, "下一年", { year++ }, enabled = year < 9999)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    AtlasIconButton(AtlasSymbol.Back, "上个月", { visibleMonth = visibleMonth.minusMonths(1) }, enabled = visibleMonth.year > 1900)
+                    Text(monthTitle(visibleMonth), Modifier.weight(1f), textAlign = TextAlign.Center, style = MaterialTheme.typography.titleSmall)
+                    AtlasIconButton(AtlasSymbol.Next, "下个月", { visibleMonth = visibleMonth.plusMonths(1) }, enabled = visibleMonth.year < 9999)
                 }
-                for (row in 0..3) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        for (column in 1..3) {
-                            val number = row * 3 + column
-                            FilterChip(
-                                selected = year == month.year && number == month.monthValue,
-                                onClick = { onSelect(YearMonth.of(year, number)) },
-                                label = { Text("${number}月") }, modifier = Modifier.weight(1f)
-                            )
+                Row(Modifier.fillMaxWidth()) {
+                    WEEKDAY_HEADERS.forEach { wd ->
+                        Text(
+                            wd,
+                            Modifier.weight(1f),
+                            textAlign = TextAlign.Center,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant
+                        )
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    weeks.forEach { row ->
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            row.forEach { day ->
+                                val inMonth = YearMonth.from(day) == visibleMonth
+                                val isSelected = day == selectedDate
+                                val isToday = day == today
+                                Surface(
+                                    onClick = { onSelect(day) },
+                                    modifier = Modifier.weight(1f).height(38.dp),
+                                    shape = CircleShape,
+                                    color = when {
+                                        isSelected -> colors.primary
+                                        isToday -> colors.primaryContainer.copy(alpha = 0.65f)
+                                        else -> Color.Transparent
+                                    }
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            day.dayOfMonth.toString(),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = when {
+                                                isSelected -> colors.onPrimary
+                                                isToday -> colors.primary
+                                                inMonth -> colors.onSurface
+                                                else -> colors.onSurfaceVariant.copy(alpha = 0.42f)
+                                            }
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+        confirmButton = {
+            if (selectedDate != today) {
+                TextButton(onClick = { onSelect(today) }) { Text("回到今天") }
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+    )
+}
+
+@Composable
+private fun WeekChoiceDialog(
+    selectedAnchor: LocalDate,
+    onDismiss: () -> Unit,
+    onSelect: (LocalDate) -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    val tokens = LocalAtlasTokens.current
+    val today = remember { LocalDate.now() }
+    val selectedWeek = remember(selectedAnchor) { analysisWindow("周", selectedAnchor) }
+    val currentWeek = remember(today) { analysisWindow("周", today) }
+    val fmt = remember { java.time.format.DateTimeFormatter.ofPattern("M/d") }
+    var visibleMonth by remember(selectedWeek.from) { mutableStateOf(YearMonth.from(selectedAnchor)) }
+    val weeks = remember(visibleMonth) { weeksInMonthGrid(visibleMonth) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = MaterialTheme.shapes.large,
+        containerColor = colors.surface,
+        title = { Text("选择周") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    AtlasIconButton(AtlasSymbol.Back, "上个月", { visibleMonth = visibleMonth.minusMonths(1) }, enabled = visibleMonth.year > 1900)
+                    Text(monthTitle(visibleMonth), Modifier.weight(1f), textAlign = TextAlign.Center, style = MaterialTheme.typography.titleSmall)
+                    AtlasIconButton(AtlasSymbol.Next, "下个月", { visibleMonth = visibleMonth.plusMonths(1) }, enabled = visibleMonth.year < 9999)
+                }
+                Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp)) {
+                    WEEKDAY_HEADERS.forEach { wd ->
+                        Text(
+                            wd,
+                            Modifier.weight(1f),
+                            textAlign = TextAlign.Center,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant
+                        )
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    weeks.forEach { row ->
+                        val monday = row.first()
+                        val sunday = row.last()
+                        val isSelectedWeek = monday == selectedWeek.from
+                        val isThisWeek = monday == currentWeek.from
+                        Surface(
+                            onClick = { onSelect(monday) },
+                            modifier = Modifier.fillMaxWidth().testTag("week-row-$monday"),
+                            shape = RoundedCornerShape(14.dp),
+                            color = when {
+                                isSelectedWeek -> colors.primaryContainer
+                                isThisWeek -> colors.surfaceContainerLow
+                                else -> Color.Transparent
+                            },
+                            border = when {
+                                isSelectedWeek -> BorderStroke(1.2.dp, colors.primary)
+                                isThisWeek -> BorderStroke(1.dp, tokens.controlBorder)
+                                else -> BorderStroke(0.5.dp, colors.outlineVariant.copy(alpha = 0.45f))
+                            }
+                        ) {
+                            Column(
+                                Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 7.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                    row.forEach { day ->
+                                        val inMonth = YearMonth.from(day) == visibleMonth
+                                        val isToday = day == today
+                                        Text(
+                                            text = day.dayOfMonth.toString(),
+                                            modifier = Modifier.weight(1f),
+                                            textAlign = TextAlign.Center,
+                                            style = if (isToday || isSelectedWeek) MaterialTheme.typography.labelLarge else MaterialTheme.typography.bodyMedium,
+                                            color = when {
+                                                isSelectedWeek && inMonth -> colors.onPrimaryContainer
+                                                isSelectedWeek -> colors.onPrimaryContainer.copy(alpha = 0.65f)
+                                                isToday -> colors.primary
+                                                inMonth -> colors.onSurface
+                                                else -> colors.onSurfaceVariant.copy(alpha = 0.45f)
+                                            }
+                                        )
+                                    }
+                                }
+                                Row(
+                                    Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        "${monday.format(fmt)} – ${sunday.format(fmt)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isSelectedWeek) colors.primary else colors.onSurfaceVariant
+                                    )
+                                    if (isThisWeek) {
+                                        Text("本周", style = MaterialTheme.typography.labelSmall, color = colors.primary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (selectedWeek != currentWeek) {
+                TextButton(onClick = { onSelect(currentWeek.from) }) { Text("回到本周") }
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+    )
+}
+
+@Composable
+private fun MonthChoiceDialog(month: YearMonth, onDismiss: () -> Unit, onSelect: (YearMonth) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val tokens = LocalAtlasTokens.current
+    val currentMonth = remember { YearMonth.now() }
+    var year by rememberSaveable(month.year) { mutableIntStateOf(month.year) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = MaterialTheme.shapes.large,
+        containerColor = colors.surface,
+        title = { Text("选择月份") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    AtlasIconButton(AtlasSymbol.Back, "上一年", { year-- }, enabled = year > 1900)
+                    Text("$year 年", Modifier.weight(1f), textAlign = TextAlign.Center, style = MaterialTheme.typography.titleSmall)
+                    AtlasIconButton(AtlasSymbol.Next, "下一年", { year++ }, enabled = year < 9999)
+                }
+                for (row in 0..3) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (column in 1..3) {
+                            val number = row * 3 + column
+                            val ym = YearMonth.of(year, number)
+                            val selected = ym == month
+                            val isCurrent = ym == currentMonth
+                            Surface(
+                                onClick = { onSelect(ym) },
+                                modifier = Modifier.weight(1f).height(42.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                color = when {
+                                    selected -> colors.primaryContainer
+                                    isCurrent -> colors.surfaceContainerLow
+                                    else -> Color.Transparent
+                                },
+                                border = BorderStroke(
+                                    width = if (selected) 1.2.dp else 1.dp,
+                                    color = if (selected) colors.primary else tokens.controlBorder
+                                )
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        "${number}月",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = when {
+                                            selected -> colors.onPrimaryContainer
+                                            isCurrent -> colors.primary
+                                            else -> colors.onSurface
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (month != currentMonth) {
+                TextButton(onClick = { onSelect(currentMonth) }) { Text("回到本月") }
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+    )
+}
+
+@Composable
+private fun YearChoiceDialog(
+    selectedYear: Int,
+    onDismiss: () -> Unit,
+    onSelect: (Int) -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    val tokens = LocalAtlasTokens.current
+    val currentYear = remember { LocalDate.now().year }
+    var pageStart by rememberSaveable(selectedYear) { mutableIntStateOf(yearGridStart(selectedYear)) }
+    val years = remember(pageStart) { yearGridFor(pageStart) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = MaterialTheme.shapes.large,
+        containerColor = colors.surface,
+        title = { Text("选择年份") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    AtlasIconButton(AtlasSymbol.Back, "前 12 年", { pageStart = (pageStart - 12).coerceAtLeast(1900) }, enabled = pageStart > 1900)
+                    Text(
+                        "${years.first()} – ${years.last()}",
+                        Modifier.weight(1f),
+                        textAlign = TextAlign.Center,
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    AtlasIconButton(AtlasSymbol.Next, "后 12 年", { pageStart = (pageStart + 12).coerceAtMost(9988) }, enabled = pageStart + 12 <= 9988)
+                }
+                years.chunked(3).forEach { rowYears ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        rowYears.forEach { y ->
+                            val selected = y == selectedYear
+                            val isCurrent = y == currentYear
+                            Surface(
+                                onClick = { onSelect(y) },
+                                modifier = Modifier.weight(1f).height(42.dp).testTag("year-cell-$y"),
+                                shape = RoundedCornerShape(12.dp),
+                                color = when {
+                                    selected -> colors.primaryContainer
+                                    isCurrent -> colors.surfaceContainerLow
+                                    else -> Color.Transparent
+                                },
+                                border = BorderStroke(
+                                    width = if (selected) 1.2.dp else 1.dp,
+                                    color = if (selected) colors.primary else tokens.controlBorder
+                                )
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        "$y",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = when {
+                                            selected -> colors.onPrimaryContainer
+                                            isCurrent -> colors.primary
+                                            else -> colors.onSurface
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (selectedYear != currentYear) {
+                TextButton(onClick = { onSelect(currentYear) }) { Text("回到今年") }
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
     )
 }
 

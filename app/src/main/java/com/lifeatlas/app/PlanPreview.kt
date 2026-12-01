@@ -318,6 +318,7 @@ private fun ZoomableReceiptPreview(
                 ZoomableReceiptPreview(effectiveImages, onOpenFullImage = onPreviewImage)
             }
             if (recordCount >= 2 && !busy) {
+                var batchDateDialog by remember { mutableStateOf(false) }
                 Row(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -327,17 +328,24 @@ private fun ZoomableReceiptPreview(
                         ?.optJSONObject("args")?.s("date")?.ifBlank { LocalDate.now().toString() }
                         ?: LocalDate.now().toString()
                     OutlinedButton(
-                        onClick = {
-                            pickDate(context, sampleDate) { picked ->
-                                edited = batchUpdateRecordDate(edited, picked)
-                                validation = ""
-                            }
-                        },
+                        onClick = { batchDateDialog = true },
                         modifier = Modifier.weight(1f).heightIn(min = 44.dp).testTag("plan-batch-date")
                     ) {
                         AtlasGlyph(AtlasSymbol.Calendar, colors.primary, size = 15.dp)
                         Spacer(Modifier.width(5.dp))
                         Text("批量改日期")
+                    }
+                    if (batchDateDialog) {
+                        val initial = runCatching { LocalDate.parse(sampleDate) }.getOrDefault(LocalDate.now())
+                        DayChoiceDialog(
+                            selectedDate = initial,
+                            onDismiss = { batchDateDialog = false },
+                            onSelect = { picked ->
+                                batchDateDialog = false
+                                edited = batchUpdateRecordDate(edited, picked.toString())
+                                validation = ""
+                            }
+                        )
                     }
                     if (metricList.isNotEmpty()) {
                         OutlinedButton(

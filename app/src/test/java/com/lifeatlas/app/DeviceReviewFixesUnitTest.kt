@@ -169,4 +169,33 @@ class DeviceReviewFixesUnitTest {
         assertTrue(promptNoNote.contains("晚饭拍照打卡"))
         assertFalse(promptNoNote.contains("验收条件："))
     }
+
+    @Test
+    fun periodPickerGridsCoverFullWeeksYearsAndCurrentPeriodDetection() {
+        val dec2026 = java.time.YearMonth.of(2026, 12)
+        val weeks = weeksInMonthGrid(dec2026)
+        assertTrue(weeks.size in 4..6)
+        weeks.forEach { row ->
+            assertEquals(7, row.size)
+            assertEquals(java.time.DayOfWeek.MONDAY, row.first().dayOfWeek)
+            assertEquals(java.time.DayOfWeek.SUNDAY, row.last().dayOfWeek)
+        }
+        val flat = weeks.flatten()
+        assertTrue(dec2026.atDay(1) in flat)
+        assertTrue(dec2026.atEndOfMonth() in flat)
+
+        assertEquals(2024, yearGridStart(2026))
+        assertEquals(2012, yearGridStart(2023))
+        val grid2026 = yearGridFor(yearGridStart(2026))
+        assertEquals(12, grid2026.size)
+        assertEquals(2024, grid2026.first())
+        assertEquals(2035, grid2026.last())
+
+        val today = java.time.LocalDate.of(2026, 12, 1)
+        assertTrue(isCurrentAnalysisPeriod("周", java.time.LocalDate.of(2026, 12, 5), today))
+        assertFalse(isCurrentAnalysisPeriod("周", java.time.LocalDate.of(2026, 11, 29), today))
+        assertTrue(isCurrentAnalysisPeriod("月", java.time.LocalDate.of(2026, 12, 20), today))
+        assertTrue(isCurrentAnalysisPeriod("年", java.time.LocalDate.of(2026, 1, 1), today))
+        assertFalse(isCurrentAnalysisPeriod("年", java.time.LocalDate.of(2025, 12, 31), today))
+    }
 }

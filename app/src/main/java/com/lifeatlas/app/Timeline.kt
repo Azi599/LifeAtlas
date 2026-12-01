@@ -370,15 +370,26 @@ private fun TimelineFilter(
 
 @Composable
 private fun FilterDate(label: String, date: String, onSelect: (String) -> Unit) {
-    val context = LocalContext.current
+    var picking by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
         AtlasControl(
             "$label · ${date.ifBlank { "不限" }}",
             AtlasSymbol.Calendar,
-            onClick = { pickDate(context, date, onSelect) },
+            onClick = { picking = true },
             modifier = Modifier.weight(1f)
         )
         if (date.isNotBlank()) AtlasIconButton(AtlasSymbol.Close, "清除$label", { onSelect("") })
+    }
+    if (picking) {
+        val initial = runCatching { LocalDate.parse(date) }.getOrDefault(LocalDate.now())
+        DayChoiceDialog(
+            selectedDate = initial,
+            onDismiss = { picking = false },
+            onSelect = { picked ->
+                picking = false
+                onSelect(picked.toString())
+            }
+        )
     }
 }
 

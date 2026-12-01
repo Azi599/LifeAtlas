@@ -575,9 +575,20 @@ fun EditFactDialog(
 }
 @Composable
 fun DateInput(label: String, date: String, onChange: (String) -> Unit) {
-    val context = androidx.compose.ui.platform.LocalContext.current
+    var picking by remember { mutableStateOf(false) }
     val title = if (date.isBlank()) label else "$label：$date"
-    AtlasControl(title, AtlasSymbol.Calendar, onClick = { pickDate(context, date, onChange) })
+    AtlasControl(title, AtlasSymbol.Calendar, onClick = { picking = true })
+    if (picking) {
+        val initial = runCatching { LocalDate.parse(date) }.getOrDefault(LocalDate.now())
+        DayChoiceDialog(
+            selectedDate = initial,
+            onDismiss = { picking = false },
+            onSelect = { picked ->
+                picking = false
+                onChange(picked.toString())
+            }
+        )
+    }
 }
 
 internal fun pickDate(context: Context, date: String, onChange: (String) -> Unit) {
@@ -615,13 +626,14 @@ fun TextEventDialog(
     var text by remember(initial) { mutableStateOf(initial?.s("raw_input").orEmpty()) }
     var date by remember(initial) { mutableStateOf(if(initial==null) LocalDate.now().toString() else initial.s("local_date")) }
     var confirmDelete by remember(initial) { mutableStateOf(false) }
+    var pickingDate by remember(initial) { mutableStateOf(false) }
     val validDate = date.isBlank() || runCatching { LocalDate.parse(date) }.isSuccess
     AlertDialog(onDismissRequest={if(!busy) onDismiss()},title={Text(if(initial==null) "记录文字" else "修改文字记录")},text={
         Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(text,{text=it},label={Text("内容")},modifier=Modifier.fillMaxWidth(),minLines=3,enabled=!busy)
             OutlinedTextField(date,{date=it},label={Text("发生日期（可选）")},modifier=Modifier.fillMaxWidth(),singleLine=true,enabled=!busy,
                 trailingIcon = {
-                    AtlasIconButton(AtlasSymbol.Calendar, "选择发生日期", { pickDate(context, date) { date = it } }, enabled = !busy)
+                    AtlasIconButton(AtlasSymbol.Calendar, "选择发生日期", { pickingDate = true }, enabled = !busy)
                 })
             if (!validDate) Text("请使用 YYYY-MM-DD",color=MaterialTheme.colorScheme.error)
             if (saveError.isNotBlank()) Text(saveError, color=MaterialTheme.colorScheme.error)
@@ -636,6 +648,17 @@ fun TextEventDialog(
     },confirmButton={Button(enabled=!busy && text.isNotBlank() && validDate,onClick={onSave(text.trim(),date.ifBlank{null})}){
         Text(if (busy) "正在保存" else "保存")
     }},dismissButton={TextButton(onClick=onDismiss,enabled=!busy){Text("取消")}})
+    if (pickingDate) {
+        val initialDate = runCatching { LocalDate.parse(date) }.getOrDefault(LocalDate.now())
+        DayChoiceDialog(
+            selectedDate = initialDate,
+            onDismiss = { pickingDate = false },
+            onSelect = { picked ->
+                pickingDate = false
+                date = picked.toString()
+            }
+        )
+    }
     if (confirmDelete && initial != null && onDelete != null) {
         AlertDialog(
             onDismissRequest = { if (!busy) confirmDelete = false },

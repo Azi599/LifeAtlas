@@ -36,6 +36,41 @@ internal fun analysisWindow(period: String, anchor: LocalDate): AnalysisWindow {
     return AnalysisWindow(from, to)
 }
 
+/**
+ * 生成某月按自然周（周一至周日）切分的日历行，用于「选择日期」与「整行选择周」弹窗。
+ * 每一行严格包含 7 天（周一..周日），完整覆盖该月 1 日至月末。
+ */
+internal fun weeksInMonthGrid(month: YearMonth): List<List<LocalDate>> {
+    val firstMonday = month.atDay(1).with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+    val lastSunday = month.atEndOfMonth().with(TemporalAdjusters.nextOrSame(DayOfWeek.SUNDAY))
+    val rows = mutableListOf<List<LocalDate>>()
+    var cursor = firstMonday
+    while (!cursor.isAfter(lastSunday)) {
+        rows.add((0L..6L).map { cursor.plusDays(it) })
+        cursor = cursor.plusWeeks(1)
+    }
+    return rows
+}
+
+/**
+ * 生成规整的 12 年一页网格（如 2012..2023、2024..2035），用于「年」视图直接点选年份。
+ */
+internal fun yearGridStart(year: Int): Int {
+    val aligned = Math.floorDiv(year - 2000, 12) * 12 + 2000
+    return aligned.coerceIn(1900, 9988)
+}
+
+internal fun yearGridFor(pageStartYear: Int): List<Int> {
+    val safeStart = pageStartYear.coerceIn(1900, 9988)
+    return (0 until 12).map { safeStart + it }.filter { it <= 9999 }
+}
+
+internal fun isCurrentAnalysisPeriod(
+    period: String,
+    anchor: LocalDate,
+    today: LocalDate = LocalDate.now()
+): Boolean = analysisWindow(period, anchor) == analysisWindow(period, today)
+
 internal fun previousAnalysisWindow(period: String, window: AnalysisWindow): AnalysisWindow = when (period) {
     "日" -> AnalysisWindow(window.from.minusDays(1), window.to.minusDays(1))
     "周" -> AnalysisWindow(window.from.minusWeeks(1), window.to.minusWeeks(1))

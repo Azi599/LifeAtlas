@@ -322,6 +322,7 @@ private fun StarlightHeroCard(
         label = "starlight-points"
     )
     var vacationDialogOpen by remember { mutableStateOf(false) }
+    var vacationDatePickerOpen by remember { mutableStateOf(false) }
 
     OutlinedCard(Modifier.fillMaxWidth().testTag("plan-starlight-hero")) {
         Column(
@@ -460,7 +461,7 @@ private fun StarlightHeroCard(
                     OutlinedButton(
                         onClick = {
                             vacationDialogOpen = false
-                            pickDate(context, vacationUntil.ifBlank { today.plusDays(3).toString() }) { onSetGlobalVacation(it) }
+                            vacationDatePickerOpen = true
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) { Text("选择截止日期") }
@@ -475,6 +476,17 @@ private fun StarlightHeroCard(
             },
             dismissButton = {
                 TextButton(onClick = { vacationDialogOpen = false }) { Text("关闭") }
+            }
+        )
+    }
+    if (vacationDatePickerOpen) {
+        val initial = runCatching { LocalDate.parse(vacationUntil) }.getOrDefault(LocalDate.now().plusDays(3))
+        DayChoiceDialog(
+            selectedDate = initial,
+            onDismiss = { vacationDatePickerOpen = false },
+            onSelect = { picked ->
+                vacationDatePickerOpen = false
+                onSetGlobalVacation(picked.toString())
             }
         )
     }
@@ -1151,6 +1163,7 @@ internal fun PlanEditorDialog(
                 }
 
                 if (kind == PlanKind.ONCE) {
+                    var pickingTargetDate by remember { mutableStateOf(false) }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         val todayStr = LocalDate.now().toString()
                         val tomorrowStr = LocalDate.now().plusDays(1).toString()
@@ -1158,8 +1171,19 @@ internal fun PlanEditorDialog(
                         FilterChip(selected = targetDate == tomorrowStr, onClick = { targetDate = tomorrowStr }, label = { Text("明天") })
                         FilterChip(
                             selected = targetDate != todayStr && targetDate != tomorrowStr,
-                            onClick = { pickDate(context, targetDate) { targetDate = it } },
+                            onClick = { pickingTargetDate = true },
                             label = { Text(if (targetDate != todayStr && targetDate != tomorrowStr) targetDate else "选日期") }
+                        )
+                    }
+                    if (pickingTargetDate) {
+                        val initial = runCatching { LocalDate.parse(targetDate) }.getOrDefault(LocalDate.now())
+                        DayChoiceDialog(
+                            selectedDate = initial,
+                            onDismiss = { pickingTargetDate = false },
+                            onSelect = { picked ->
+                                pickingTargetDate = false
+                                targetDate = picked.toString()
+                            }
                         )
                     }
                 } else if (kind == PlanKind.WEEKLY) {
