@@ -458,9 +458,37 @@ internal object AgentTools {
                 val target = findPlan() ?: error("未找到匹配的计划，请先用 list 确认计划名称或 ID")
                 val targetDay = rawArgs.s("targetDate").trim().takeIf(String::isNotBlank)?.let { java.time.LocalDate.parse(it) } ?: today
                 val evidence = rawArgs.s("evidence").trim()
+                if (PlanEngine.isCompletedForDate(target, targetDay)) {
+                    obj(
+                        "completed" to true,
+                        "alreadyCompleted" to true,
+                        "planId" to target.id,
+                        "title" to target.title,
+                        "delta" to 0,
+                        "starlightPoints" to ws.points,
+                        "rank" to resolveStarlightRank(ws.points).first.title,
+                        "message" to "「${target.title}」本周期已完成，无需重复打卡"
+                    )
+                } else {
+                    val res = store.toggleOrAdvancePlanDirect(target.id, targetDay, evidenceNote = evidence)
+                    obj(
+                        "completed" to true,
+                        "planId" to target.id,
+                        "title" to target.title,
+                        "delta" to res.delta,
+                        "starlightPoints" to res.workspace.points,
+                        "rank" to resolveStarlightRank(res.workspace.points).first.title,
+                        "message" to res.message
+                    )
+                }
+            }
+            "toggle", "uncomplete", "revoke", "undo_complete" -> {
+                val target = findPlan() ?: error("未找到匹配的计划，请先用 list 确认计划名称或 ID")
+                val targetDay = rawArgs.s("targetDate").trim().takeIf(String::isNotBlank)?.let { java.time.LocalDate.parse(it) } ?: today
+                val evidence = rawArgs.s("evidence").trim()
                 val res = store.toggleOrAdvancePlanDirect(target.id, targetDay, evidenceNote = evidence)
                 obj(
-                    "completed" to true,
+                    "toggled" to true,
                     "planId" to target.id,
                     "title" to target.title,
                     "delta" to res.delta,
@@ -540,7 +568,13 @@ internal object AgentTools {
                 val (_, remId) = store.deletePlanDirect(target.id)
                 if (remId.isNotBlank()) store.deletePlanReminderIfExists(remId)
                 val updated = store.planWorkspace()
-                obj("deleted" to true, "planId" to target.id, "title" to target.title, "starlightPoints" to updated.points)
+                obj(
+                    "deleted" to true,
+                    "planId" to target.id,
+                    "title" to target.title,
+                    "starlightPoints" to updated.points,
+                    "message" to "已删除计划「${target.title}」"
+                )
             }
             "create_reward" -> {
                 val title = rawArgs.s("title").trim()
@@ -548,7 +582,12 @@ internal object AgentTools {
                 require(title.isNotBlank() && cost > 0) { "请提供心愿名称（title）与正数所需星辉（costPoints）" }
                 val reward = store.addStarlightRewardDirect(title, cost, rawArgs.s("note").trim())
                 val updated = store.planWorkspace()
-                obj("createdReward" to true, "reward" to reward.toJson(), "starlightPoints" to updated.points)
+                obj(
+                    "createdReward" to true,
+                    "reward" to reward.toJson(),
+                    "starlightPoints" to updated.points,
+                    "message" to "已添加星辉心愿「$title」（需 $cost 星辉）"
+                )
             }
             "redeem_reward" -> {
                 val rid = rawArgs.s("rewardId").trim()
@@ -566,7 +605,12 @@ internal object AgentTools {
                     ?: ws.rewards.firstOrNull { query.isNotBlank() && it.title.contains(query, ignoreCase = true) }
                     ?: error("未找到要删除的星辉心愿")
                 store.deleteStarlightRewardDirect(target.id)
-                obj("deletedReward" to true, "rewardId" to target.id, "title" to target.title)
+                obj(
+                    "deletedReward" to true,
+                    "rewardId" to target.id,
+                    "title" to target.title,
+                    "message" to "已删除星辉心愿「${target.title}」"
+                )
             }
             "stats" -> {
                 val stats30 = store.queryPlanCompletionStats(today.minusDays(29), today)
@@ -687,7 +731,12 @@ internal object AgentTools {
                     ?: rules.firstOrNull { query.isNotBlank() && it.title.contains(query, ignoreCase = true) }
                     ?: error("未找到要删除的周期账单")
                 store.saveRecurringRulesDirect(rules.filterNot { it.id == target.id })
-                obj("deletedRule" to true, "ruleId" to target.id, "title" to target.title)
+                obj(
+                    "deletedRule" to true,
+                    "ruleId" to target.id,
+                    "title" to target.title,
+                    "message" to "已删除周期账单「${target.title}」"
+                )
             }
             else -> obj(
                 "monthlyBudgetCny" to store.monthlyBudgetCny()?.stripTrailingZeros()?.toPlainString(),
@@ -697,7 +746,7 @@ internal object AgentTools {
     }
 
     /**
-     * 规范化 commit_plan 的步骤数组：补全缺失的 stepId，确保结构整洁。
+     * 规范化 commit_plan 的步骤数组：补全缺失的 stepId，归并计划/周期账单常见别名动作，确保结构整洁。
      */
     internal fun normalizeCommitPlan(rawArgs: JSONObject): JSONObject {
         val plan = rawArgs.copyJson()
@@ -705,7 +754,10 @@ internal object AgentTools {
         for (i in 0 until steps.length()) {
             val st = steps.optJSONObject(i) ?: continue
             if (st.s("stepId").isBlank()) st.put("stepId", "s${i + 1}")
-            if (st.optJSONObject("args") == null) st.put("args", JSONObject())
+            val rawStepArgs = st.optJSONObject("args") ?: JSONObject()
+            val (canonicalAction, canonicalArgs) = normalizeCommitActionAndArgs(st.s("actionId"), rawStepArgs)
+            st.put("actionId", canonicalAction)
+            st.put("args", canonicalArgs)
         }
         if (plan.s("title").isBlank()) plan.put("title", "执行操作")
         if (!plan.has("summarize")) plan.put("summarize", plan.s("reply").isBlank())

@@ -403,6 +403,14 @@ class AtlasStore(val appContext:Context, name:String="lifeatlas.db") : SQLiteOpe
 
     internal fun currentEpoch(): Long = databaseCommits.epoch
 
+    private var directMutationInTx: Boolean = false
+
+    internal fun inAtlasTransaction(): Boolean = journal != null
+
+    internal fun notifyDirectMutationInTransaction() {
+        if (journal != null) directMutationInTx = true
+    }
+
     internal fun <T> readDataset(block: () -> T): T =
         synchronized(this) { synchronized(databaseCommits, block) }
 
@@ -423,14 +431,19 @@ class AtlasStore(val appContext:Context, name:String="lifeatlas.db") : SQLiteOpe
         }
     }
 
-    private fun committedChange(requestId: String, nextEpoch: Long, patches: List<JSONObject>): CommittedChange =
+    private fun committedChange(
+        requestId: String,
+        nextEpoch: Long,
+        patches: List<JSONObject>,
+        forceFullRefresh: Boolean = false
+    ): CommittedChange =
         CommittedChange(requestId, nextEpoch, touchedReceiptIds(patches).takeUnless {
-            patches.any { patch -> patch.s("table") == "atlas_objects" }
+            forceFullRefresh || patches.any { patch -> patch.s("table") == "atlas_objects" }
         })
 
     fun transact(title:String,requestId:String=uid(),includeInUndo:Boolean=true,block:()->JSONObject):JSONObject = readDataset {
         one("atlas_operations",requestId)?.let { return@readDataset JSONObject(it.s("result")) }
-        require(journal==null);val db=writableDatabase;db.beginTransaction();journal=JSONArray()
+        require(journal==null);val db=writableDatabase;db.beginTransaction();journal=JSONArray();directMutationInTx=false
         var change: CommittedChange? = null
         val result = try {
             val output=block();val patches=journal!!
@@ -442,9 +455,10 @@ class AtlasStore(val appContext:Context, name:String="lifeatlas.db") : SQLiteOpe
             if (hasFactsPatch) {
                 AtlasMigration.recomputeExactAutoLegFolding(db)
             }
-            if (patchList.isNotEmpty()) {
+            val hadDirectMutation = directMutationInTx
+            if (patchList.isNotEmpty() || hadDirectMutation) {
                 val nextEpoch = AtlasMigration.bumpPersistedEpoch(db, currentEpoch() + 1L)
-                change = committedChange(requestId, nextEpoch, patchList)
+                change = committedChange(requestId, nextEpoch, patchList, forceFullRefresh = hadDirectMutation)
             }
             if (output.has("steps") && output.s("status") == "DONE") {
                 output.put("datasetEpoch", change?.datasetEpoch ?: currentEpoch())
@@ -455,7 +469,7 @@ class AtlasStore(val appContext:Context, name:String="lifeatlas.db") : SQLiteOpe
                 "patches" to if (includeInUndo) patches.toString() else "[]","result" to output.toString(),"undone" to 0,"created_at" to now())))
             db.setTransactionSuccessful()
             output
-        } finally {journal=null;db.endTransaction()}
+        } finally {directMutationInTx=false;journal=null;db.endTransaction()}
         change?.let(::publishCommit)
         result
     }

@@ -55,7 +55,10 @@ import java.time.YearMonth
 import java.time.ZoneId
 import java.time.temporal.ChronoUnit
 
-private data class FinanceOverview(val cash: List<JSONObject>, val spending: List<ChartSlice>)
+private data class FinanceOverview(
+    val cash: List<JSONObject>,
+    val spending: List<ChartSlice>
+)
 
 private fun financeOverview(store: AtlasStore, window: AnalysisWindow): FinanceOverview {
     val cash = store.cashflow(window.from.toString(), window.to.toString())
@@ -359,6 +362,9 @@ private fun AnalyticsOverview(
     }
     var wholePeriod by rememberSaveable { mutableStateOf(false) }
     var activityChart by rememberSaveable { mutableStateOf("bar") }
+    var financeTrendChart by rememberSaveable { mutableStateOf("bar") }
+    var financeTrendKind by rememberSaveable { mutableStateOf("expense") }
+    var timeTrendChart by rememberSaveable { mutableStateOf("bar") }
     var timeChart by rememberSaveable { mutableStateOf("ring") }
     var spendingChart by rememberSaveable { mutableStateOf("ring") }
     var activeDetailChart by rememberSaveable { mutableStateOf("") }
@@ -383,10 +389,12 @@ private fun AnalyticsOverview(
         onContextChange?.invoke(AnalyticsViewContext("", "概览", period, from, to))
     }
     var finance by remember(window, state.datasetEpoch) { mutableStateOf<FinanceOverview?>(null) }
+    var financeSeries by remember(window, state.datasetEpoch) { mutableStateOf<Pair<List<JSONObject>, List<JSONObject>>>(emptyList<JSONObject>() to emptyList()) }
     var prevFinance by remember(prevWindow, state.datasetEpoch) { mutableStateOf<FinanceOverview?>(null) }
     var activity by remember(window, state.datasetEpoch) { mutableStateOf<RecordActivity?>(null) }
     var prevActivity by remember(prevWindow, state.datasetEpoch) { mutableStateOf<RecordActivity?>(null) }
     var time by remember(window, state.datasetEpoch) { mutableStateOf<TimeComposition?>(null) }
+    var timeSeries by remember(window, state.datasetEpoch) { mutableStateOf<List<JSONObject>>(emptyList()) }
     var prevTime by remember(prevWindow, state.datasetEpoch) { mutableStateOf<TimeComposition?>(null) }
     var accountHealth by remember(window, state.datasetEpoch) { mutableStateOf<AccountHealthSummary?>(null) }
     var planStats by remember(window, state.datasetEpoch) { mutableStateOf<PlanCompletionStats?>(null) }
@@ -413,7 +421,8 @@ private fun AnalyticsOverview(
         }
         try {
             val (nextFinance, nextPrevFinance) = withContext(Dispatchers.IO) {
-                financeOverview(vm.store, window) to runCatching { financeOverview(vm.store, prevWindow) }.getOrNull()
+                financeOverview(vm.store, window) to
+                    runCatching { financeOverview(vm.store, prevWindow) }.getOrNull()
             }
             val (nextHealth, nextMonthSpent, nextPlanStats) = withContext(Dispatchers.IO) {
                 val healthFrom = minOf(window.from, systemToday.minusDays(29))
@@ -447,16 +456,37 @@ private fun AnalyticsOverview(
     }
 
     val hasRunningTimer = state.timers.any { it.s("state") == "RUNNING" } && LocalDate.now() in from..to
-    LaunchedEffect(state.revision, state.datasetEpoch, from, to, prevWindow, hasRunningTimer) {
+    val financeMonthly = shouldUseMonthlyBuckets(period, window) && financeTrendChart != "heatmap"
+    val timeMonthly = shouldUseMonthlyBuckets(period, window) && timeTrendChart != "heatmap"
+    LaunchedEffect(state.revision, state.datasetEpoch, window, financeMonthly) {
+        if (window.from < window.to) {
+            val expectedEpoch = vm.store.currentEpoch()
+            val refreshed = withContext(Dispatchers.IO) {
+                runCatching { vm.store.cashflowTrendSeries(window, financeMonthly) }.getOrNull()
+            }
+            if (refreshed != null && vm.store.currentEpoch() == expectedEpoch) {
+                financeSeries = refreshed
+            }
+        } else {
+            financeSeries = emptyList<JSONObject>() to emptyList()
+        }
+    }
+    LaunchedEffect(state.revision, state.datasetEpoch, from, to, prevWindow, hasRunningTimer, timeMonthly) {
         do {
             val expectedEpoch = vm.store.currentEpoch()
             try {
-                val (nextTime, nextPrevTime) = withContext(Dispatchers.IO) {
-                    vm.store.timeComposition(from, to) to runCatching { vm.store.timeComposition(prevWindow.from, prevWindow.to) }.getOrNull()
+                val (nextTime, nextPrevTime, nextTimeSeries) = withContext(Dispatchers.IO) {
+                    val cur = vm.store.timeComposition(from, to)
+                    val prev = runCatching { vm.store.timeComposition(prevWindow.from, prevWindow.to) }.getOrNull()
+                    val series = if (from < to) {
+                        runCatching { vm.store.dailyTimeSeries(window, timeMonthly) }.getOrDefault(emptyList())
+                    } else emptyList()
+                    Triple(cur, prev, series)
                 }
                 if (vm.store.currentEpoch() == expectedEpoch) {
                     time = nextTime
                     prevTime = nextPrevTime
+                    timeSeries = nextTimeSeries
                     timeFailure = ""
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -647,7 +677,7 @@ private fun AnalyticsOverview(
                             primaryValue = rateLabel,
                             subtitle = sub.ifBlank { "${ps.activePlanCount} 个活跃计划" },
                             expanded = false,
-                            onClick = {}
+                            onClick = null
                         )
                     }
                     val metricCount = remember(state.objects) { state.objects.count { it.s("type") == "METRIC" && it.optInt("archived") == 0 } }
@@ -681,7 +711,52 @@ private fun AnalyticsOverview(
                         if (cash.isNotEmpty()) {
                             cash.forEach { CashflowSummary(it) }
                         }
-                        finance?.spending?.takeIf { it.isNotEmpty() }?.let { spending ->
+                        val (expSeries, incSeries) = financeSeries
+                        if (from < to && (expSeries.isNotEmpty() || incSeries.isNotEmpty())) {
+                            val activeKind = when {
+                                financeTrendKind == "income" && incSeries.isNotEmpty() -> "income"
+                                expSeries.isNotEmpty() -> "expense"
+                                else -> "income"
+                            }
+                            val activePoints = if (activeKind == "income") incSeries else expSeries
+                            val activeHeading = if (activeKind == "income") {
+                                if (financeMonthly) "每月收入" else "每日收入"
+                            } else {
+                                if (financeMonthly) "每月支出" else "每日支出"
+                            }
+                            OutlinedCard(Modifier.fillMaxWidth().animateContentSize(AtlasSprings.FluidIntSize)) {
+                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    if (expSeries.isNotEmpty() && incSeries.isNotEmpty()) {
+                                        AtlasPeriodTabs(
+                                            options = listOf("支出", "收入"),
+                                            selected = if (activeKind == "income") "收入" else "支出",
+                                            onSelect = { financeTrendKind = if (it == "收入") "income" else "expense" }
+                                        )
+                                    }
+                                    ChartStyleTabs(financeTrendChart, supported = listOf("bar", "line", "heatmap")) { financeTrendChart = it }
+                                    Trend(
+                                        points = activePoints,
+                                        unit = "元",
+                                        type = financeTrendChart,
+                                        breakAtMissing = true,
+                                        from = from,
+                                        to = to,
+                                        monthly = financeMonthly,
+                                        decimals = 2,
+                                        showStatistics = true,
+                                        heading = if (financeTrendChart == "heatmap") (if (activeKind == "income") "收入日历" else "支出日历") else activeHeading,
+                                        onOpenRecords = onOpenRecords?.let { open ->
+                                            { day ->
+                                                val bucket = window.bucket(day, financeMonthly)
+                                                open(AnalysisRecordsRequest(bucket.from, bucket.to, AnalysisRecordKind.ACTIVITY, label = activeHeading))
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                        // 仅当存在 ≥ 2 个支出分类时展示分类占比构成，避免单分类 100% 单色环/无日期单柱废图
+                        finance?.spending?.takeIf { it.size >= 2 }?.let { spending ->
                             OutlinedCard(Modifier.fillMaxWidth()) {
                                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                     Text("支出构成", style = MaterialTheme.typography.titleSmall)
@@ -692,24 +767,55 @@ private fun AnalyticsOverview(
                         }
                     }
                     "time" -> {
-                        if (recordedTime.isNotEmpty()) OutlinedCard(Modifier.fillMaxWidth()) {
-                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                AtlasSectionTitle("时间占比")
-                                AtlasPeriodTabs(listOf("已记录", "整个时段"), if (wholePeriod) "整个时段" else "已记录",
-                                    { wholePeriod = it == "整个时段" })
-                                val fullRange = if (wholePeriod) {
-                                    val zone = ZoneId.systemDefault()
-                                    val beginning = from.atStartOfDay(zone).toInstant()
-                                    val end = to.plusDays(1).atStartOfDay(zone).toInstant()
-                                    val unrecorded = (secondsBetween(beginning, end) - totalRecordedSeconds)
-                                        .coerceAtLeast(BigDecimal.ZERO)
-                                    if (unrecorded.signum() > 0) recordedTime + ChartSlice("未记录", unrecorded, unrecorded = true) else recordedTime
-                                } else recordedTime
-                                ChartStyleTabs(timeChart, supported = listOf("ring", "bar")) { timeChart = it }
-                                CompositionChart(fullRange, timeChart, ::formatDuration, summary = if (wholePeriod) "所选时段" else "已记录")
+                        if (from < to && timeSeries.isNotEmpty()) {
+                            OutlinedCard(Modifier.fillMaxWidth().animateContentSize(AtlasSprings.FluidIntSize)) {
+                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    ChartStyleTabs(timeTrendChart, supported = listOf("bar", "line", "heatmap")) { timeTrendChart = it }
+                                    Trend(
+                                        points = timeSeries,
+                                        unit = "小时",
+                                        type = timeTrendChart,
+                                        breakAtMissing = true,
+                                        from = from,
+                                        to = to,
+                                        monthly = timeMonthly,
+                                        decimals = 2,
+                                        showStatistics = true,
+                                        heading = if (timeTrendChart == "heatmap") "时长日历" else if (timeMonthly) "每月时长" else "每日时长",
+                                        onOpenRecords = onOpenRecords?.let { open ->
+                                            { day ->
+                                                val bucket = window.bucket(day, timeMonthly)
+                                                open(AnalysisRecordsRequest(bucket.from, bucket.to, AnalysisRecordKind.ACTIVITY, label = "时间记录"))
+                                            }
+                                        }
+                                    )
+                                }
                             }
                         }
-                        if (untimedTime.isNotEmpty()) OutlinedCard(Modifier.fillMaxWidth()) {
+                        if (recordedTime.isNotEmpty()) {
+                            val hasMultipleActivities = recordedTime.size >= 2
+                            val effectiveWholePeriod = if (hasMultipleActivities) wholePeriod else true
+                            OutlinedCard(Modifier.fillMaxWidth()) {
+                                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    AtlasSectionTitle(if (hasMultipleActivities) "时间占比" else "占全时段比例")
+                                    if (hasMultipleActivities) {
+                                        AtlasPeriodTabs(listOf("已记录", "整个时段"), if (wholePeriod) "整个时段" else "已记录",
+                                            { wholePeriod = it == "整个时段" })
+                                    }
+                                    val fullRange = if (effectiveWholePeriod) {
+                                        val zone = ZoneId.systemDefault()
+                                        val beginning = from.atStartOfDay(zone).toInstant()
+                                        val end = to.plusDays(1).atStartOfDay(zone).toInstant()
+                                        val unrecorded = (secondsBetween(beginning, end) - totalRecordedSeconds)
+                                            .coerceAtLeast(BigDecimal.ZERO)
+                                        if (unrecorded.signum() > 0) recordedTime + ChartSlice("未记录", unrecorded, unrecorded = true) else recordedTime
+                                    } else recordedTime
+                                    ChartStyleTabs(timeChart, supported = listOf("ring", "bar")) { timeChart = it }
+                                    CompositionChart(fullRange, timeChart, ::formatDuration, summary = if (effectiveWholePeriod) "所选时段" else "已记录")
+                                }
+                            }
+                        }
+                        if (untimedTime.size >= 2 || (untimedTime.isNotEmpty() && from == to)) OutlinedCard(Modifier.fillMaxWidth()) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 Text("仅记录时长", style = MaterialTheme.typography.titleSmall)
                                 CompositionPie(untimedTime, ::formatDuration)
@@ -717,7 +823,7 @@ private fun AnalyticsOverview(
                         }
                     }
                     "activity" -> {
-                        val monthly = period == "年" && activityChart != "heatmap"
+                        val monthly = shouldUseMonthlyBuckets(period, window) && activityChart != "heatmap"
                         activity?.takeIf { it.total > 0 }?.let { records ->
                             OverviewRecordGroups(records.groups, window, onOpenRecords)
                             val series = remember(records, monthly) { records.series(monthly) }
@@ -1121,7 +1227,7 @@ private fun OverviewSummaryRow(
     expanded: Boolean,
     delta: PeriodDelta? = null,
     favorableDown: Boolean = false,
-    onClick: () -> Unit
+    onClick: (() -> Unit)? = null
 ) {
     val colors = MaterialTheme.colorScheme
     val tokens = LocalAtlasTokens.current
@@ -1137,10 +1243,12 @@ private fun OverviewSummaryRow(
         label = "overview-row-arrow"
     )
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 56.dp).clickable(role = Role.Button) {
-            haptics()
-            onClick()
-        }.padding(vertical = 6.dp, horizontal = 2.dp),
+        Modifier.fillMaxWidth().heightIn(min = 56.dp).then(
+            if (onClick != null) Modifier.clickable(role = Role.Button) {
+                haptics()
+                onClick()
+            } else Modifier
+        ).padding(vertical = 6.dp, horizontal = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -1175,8 +1283,10 @@ private fun OverviewSummaryRow(
                 PeriodDeltaPill(delta = delta, favorableDown = favorableDown)
             }
         }
-        Box(Modifier.rotate(arrowRotation)) {
-            AtlasGlyph(AtlasSymbol.Next, colors.onSurfaceVariant, size = 16.dp)
+        if (onClick != null) {
+            Box(Modifier.rotate(arrowRotation)) {
+                AtlasGlyph(AtlasSymbol.Next, colors.onSurfaceVariant, size = 16.dp)
+            }
         }
     }
 }

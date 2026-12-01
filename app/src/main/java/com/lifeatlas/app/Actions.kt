@@ -6,6 +6,83 @@ import java.math.BigDecimal
 import java.time.*
 
 class CapabilityMissing(val action:String):IllegalStateException("需要扩展操作能力")
+
+/**
+ * 纯函数：将模型可能输出到 commit_plan 中的计划/周期账单别名动作统一归一化为标准 actionId 与 args。
+ */
+internal fun normalizeCommitActionAndArgs(action: String, args: JSONObject): Pair<String, JSONObject> {
+    val cleanAction = action.trim()
+    val out = args.copyJson()
+    val lower = cleanAction.lowercase()
+    val planModeByAlias = mapOf(
+        "plan.complete" to "complete",
+        "plan.done" to "complete",
+        "plan.checkin" to "complete",
+        "plan.check_in" to "complete",
+        "plan.toggle" to "toggle",
+        "plan.uncomplete" to "uncomplete",
+        "plan.revoke" to "revoke",
+        "plan.create" to "create",
+        "plan.add" to "create",
+        "plan.update" to "update",
+        "plan.edit" to "update",
+        "plan.fail" to "fail",
+        "plan.miss" to "fail",
+        "plan.makeup" to "makeup",
+        "plan.freeze" to "freeze",
+        "plan.vacation" to "freeze",
+        "plan.leave" to "freeze",
+        "plan.excuse" to "excuse",
+        "plan.refund_leave" to "excuse",
+        "plan.delete" to "delete",
+        "plan.remove" to "delete",
+        "plan.createreward" to "create_reward",
+        "plan.create_reward" to "create_reward",
+        "plan.redeem" to "redeem_reward",
+        "plan.redeemreward" to "redeem_reward",
+        "plan.redeem_reward" to "redeem_reward",
+        "plan.deletereward" to "delete_reward",
+        "plan.delete_reward" to "delete_reward",
+        "plan.list" to "list",
+        "plan.stats" to "stats"
+    )
+    if (lower in setOf("plan.manage", "manage_plans", "atlas.manageplans", "plans.manage") || lower in planModeByAlias) {
+        planModeByAlias[lower]?.let { inferredMode ->
+            if (out.s("mode").isBlank()) out.put("mode", inferredMode)
+        }
+        return "plan.manage" to out
+    }
+    val recurringModeByAlias = mapOf(
+        "budget.set" to "set_budget",
+        "finance.setbudget" to "set_budget",
+        "recurring.setbudget" to "set_budget",
+        "recurring.set_budget" to "set_budget",
+        "budget.clear" to "clear_budget",
+        "finance.clearbudget" to "clear_budget",
+        "recurring.clearbudget" to "clear_budget",
+        "recurring.clear_budget" to "clear_budget",
+        "recurring.save" to "save_rule",
+        "recurring.create" to "save_rule",
+        "recurring.update" to "save_rule",
+        "recurring.save_rule" to "save_rule",
+        "recurring.delete" to "delete_rule",
+        "recurring.remove" to "delete_rule",
+        "recurring.delete_rule" to "delete_rule",
+        "recurring.list" to "list"
+    )
+    if (lower in setOf("recurring.manage", "manage_recurring", "atlas.managerecurring") || lower in recurringModeByAlias) {
+        recurringModeByAlias[lower]?.let { inferredMode ->
+            if (out.s("mode").isBlank()) out.put("mode", inferredMode)
+        }
+        if (out.s("mode").equals("set_budget", ignoreCase = true) && out.s("budgetCny").isBlank()) {
+            val fallback = out.s("amount").ifBlank { out.s("budget") }.ifBlank { out.s("value") }.trim()
+            if (fallback.isNotBlank()) out.put("budgetCny", fallback)
+        }
+        return "recurring.manage" to out
+    }
+    return cleanAction to out
+}
+
 class Actions(val store:AtlasStore) {
     val catalog=linkedMapOf(
         "atlas.writeFile" to "在应用中创建或修改文件 args id?,name?,mimeType?,encoding?(UTF8/BASE64),content?,queries?:[{key,actionId,args,days?}]",
@@ -63,6 +140,8 @@ class Actions(val store:AtlasStore) {
         "reminder.list" to "查看当前提醒",
         "reminder.toggle" to "开启或关闭已有提醒 args id, enabled",
         "reminder.delete" to "删除已有提醒 args id；需要确认",
+        "plan.manage" to "管理计划模式与星辉积分 args mode(list/stats/create/update/complete/toggle/fail/makeup/freeze/excuse/delete/create_reward/redeem_reward/delete_reward), planId?, title?, newTitle?, kind?, targetDate?, weeklyTarget?, rewardPoints?, penaltyPoints?, criteria?, evidence?, reminderTime?, untilDate?, costPoints?, rewardId?",
+        "recurring.manage" to "管理周期账单与月度支出预算 args mode(list/set_budget/clear_budget/save_rule/delete_rule), budgetCny?, ruleId?, title?, metricId?, amount?, dayOfMonth?, account?, autoPost?, enabled?",
         "finance.cashflow" to "查询收支和净现金流 args from,to,metricIds?；排除转账，列出缺失金额",
         "finance.dailySpending" to "每日支出趋势 args from,to；未记录或金额缺失的日期留空",
         "finance.spendingShare" to "支出占比 args from,to,metricIds；缺失金额或总额不大于零时不给比例",
@@ -139,10 +218,18 @@ class Actions(val store:AtlasStore) {
             }
         }
         for (step in steps.objects()) {
-            val action = step.getString("actionId")
-            val args = step.getJSONObject("args")
+            val rawAction = step.getString("actionId")
+            val rawArgs = step.optJSONObject("args") ?: JSONObject()
+            val (action, args) = normalizeCommitActionAndArgs(rawAction, rawArgs)
+            if (action != rawAction) step.put("actionId", action)
+            step.put("args", args)
+            step.remove("planPreview")
+            step.remove("recurringPreview")
             val id = step.s("stepId")
             require(id.isNotBlank() && id !in previous) { "步骤需要唯一编号（stepId）" }
+            require(action in catalog || action in ExternalActions.ids) {
+                "不支持的操作类型：$action，请仅使用已注册的 actionId"
+            }
             when (action) {
                 "atlas.createObject" -> {
                     val type = args.getString("type")
@@ -555,6 +642,97 @@ class Actions(val store:AtlasStore) {
                         require(args.s("title").isNotBlank()) { "请说明要为哪项活动开始计时" }
                     }
                 }
+                "plan.manage" -> {
+                    val mode = args.s("mode", "list").trim().lowercase()
+                    val ws = store.planWorkspace(ledgerLimit = 1)
+                    fun findExistingPlan(): AtlasPlan? {
+                        val pid = args.s("planId").trim()
+                        if (pid.isNotBlank()) ws.plans.firstOrNull { it.id == pid }?.let { return it }
+                        val q = args.s("title").trim()
+                        if (q.isBlank()) return null
+                        return ws.plans.firstOrNull { !it.archived && it.title.equals(q, ignoreCase = true) }
+                            ?: ws.plans.firstOrNull { !it.archived && it.title.contains(q, ignoreCase = true) }
+                    }
+                    fun findExistingReward(): StarlightReward? {
+                        val rid = args.s("rewardId").trim()
+                        val q = args.s("title").trim()
+                        return ws.rewards.firstOrNull { rid.isNotBlank() && it.id == rid }
+                            ?: ws.rewards.firstOrNull { q.isNotBlank() && it.title.contains(q, ignoreCase = true) }
+                    }
+                    when (mode) {
+                        "create", "add" -> {
+                            require(args.s("title").trim().isNotBlank()) { "请提供计划名称（title）" }
+                            args.s("targetDate").trim().takeIf(String::isNotBlank)?.let(LocalDate::parse)
+                        }
+                        "complete", "done", "checkin", "check_in",
+                        "toggle", "uncomplete", "revoke", "undo_complete",
+                        "update", "edit",
+                        "fail", "miss", "give_up",
+                        "makeup", "excuse", "refund_leave",
+                        "delete", "remove" -> {
+                            val target = findExistingPlan()
+                                ?: throw IllegalArgumentException("未找到匹配的计划，请提供有效的 planId 或 title")
+                            if (mode in setOf("complete", "done", "checkin", "check_in", "toggle", "uncomplete", "revoke", "undo_complete", "update", "edit", "fail", "miss", "give_up")) {
+                                args.s("targetDate").trim().takeIf(String::isNotBlank)?.let(LocalDate::parse)
+                            }
+                            step.put(
+                                "planPreview",
+                                obj(
+                                    "title" to target.title,
+                                    "kind" to target.kind.id,
+                                    "rewardPoints" to target.rewardPoints,
+                                    "penaltyPoints" to target.penaltyPoints
+                                )
+                            )
+                        }
+                        "freeze", "vacation", "leave" -> {
+                            args.s("untilDate").trim().takeIf(String::isNotBlank)?.let(LocalDate::parse)
+                            findExistingPlan()?.let { target ->
+                                step.put("planPreview", obj("title" to target.title, "kind" to target.kind.id))
+                            }
+                        }
+                        "create_reward" -> {
+                            require(args.s("title").trim().isNotBlank() && args.optInt("costPoints", 0) > 0) {
+                                "请提供心愿名称（title）与正数所需星辉（costPoints）"
+                            }
+                        }
+                        "redeem_reward", "delete_reward" -> {
+                            val reward = findExistingReward()
+                                ?: throw IllegalArgumentException("未找到对应的星辉心愿")
+                            step.put("planPreview", obj("title" to reward.title, "costPoints" to reward.costPoints))
+                        }
+                    }
+                }
+                "recurring.manage" -> {
+                    val mode = args.s("mode", "list").trim().lowercase()
+                    val rules = store.recurringRules()
+                    when (mode) {
+                        "set_budget" -> {
+                            val amount = args.s("budgetCny").trim().toBigDecimalOrNull()
+                            require(amount != null && amount.signum() > 0) { "请提供大于 0 的月度支出预算金额（budgetCny）" }
+                        }
+                        "save_rule", "create", "update" -> {
+                            val rid = args.s("ruleId").trim()
+                            val existing = rules.firstOrNull { rid.isNotBlank() && it.id == rid }
+                                ?: args.s("title").trim().takeIf(String::isNotBlank)?.let { q ->
+                                    rules.firstOrNull { it.title.equals(q, ignoreCase = true) }
+                                }
+                            val title = args.s("title").trim().ifBlank { existing?.title.orEmpty() }
+                            val amountStr = args.s("amount").trim().ifBlank { existing?.amount.orEmpty() }
+                            require(title.isNotBlank()) { "请提供周期账单名称（title）" }
+                            require(amountStr.toBigDecimalOrNull()?.let { it.signum() > 0 } == true) { "请提供大于 0 的金额（amount）" }
+                            step.put("recurringPreview", obj("title" to title, "amount" to amountStr, "dayOfMonth" to args.optInt("dayOfMonth", existing?.dayOfMonth ?: 1)))
+                        }
+                        "delete_rule", "delete" -> {
+                            val rid = args.s("ruleId").trim()
+                            val q = args.s("title").trim()
+                            val target = rules.firstOrNull { rid.isNotBlank() && it.id == rid }
+                                ?: rules.firstOrNull { q.isNotBlank() && it.title.contains(q, ignoreCase = true) }
+                                ?: throw IllegalArgumentException("未找到要删除的周期账单")
+                            step.put("recurringPreview", obj("title" to target.title, "amount" to target.amount, "dayOfMonth" to target.dayOfMonth))
+                        }
+                    }
+                }
             }
             previous.add(id)
         }
@@ -633,7 +811,9 @@ class Actions(val store:AtlasStore) {
 
     private fun completionMessage(steps: JSONArray, refs: Map<String, JSONObject>): String {
         val count = refs.size
-        val actions = steps.objects().map { it.s("actionId") }
+        val actions = steps.objects().map {
+            normalizeCommitActionAndArgs(it.s("actionId"), it.optJSONObject("args") ?: JSONObject()).first
+        }
         val records = actions.count { it == "atlas.record" }
         val edits = actions.count { it in setOf("atlas.editRecord", "atlas.editEvent") }
         val deletes = actions.count { it in setOf("atlas.deleteRecord", "atlas.deleteEvent") }
@@ -667,7 +847,16 @@ class Actions(val store:AtlasStore) {
                     .optJSONObject("args")?.optBoolean("enabled") ?: false
                 if (enabled) "工作流已开启" else "工作流已停用"
             }
-            records > 0 && edits == 0 && deletes == 0 && actions.none { it in setOf("atlas.createView", "atlas.updateObject", "atlas.deleteObject", "atlas.layout", "atlas.setChartType", "atlas.setAppearance", "atlas.saveTheme", "atlas.resetTheme") } -> "已保存 $records 条记录"
+            records > 0 && actions.any { it in setOf("plan.manage", "recurring.manage") } -> {
+                val extra = steps.objects().mapIndexedNotNull { idx, st ->
+                    val canonical = normalizeCommitActionAndArgs(st.s("actionId"), st.optJSONObject("args") ?: JSONObject()).first
+                    if (canonical in setOf("plan.manage", "recurring.manage")) {
+                        refs[st.s("stepId", "s$idx")]?.s("message")?.takeIf(String::isNotBlank)
+                    } else null
+                }.distinct()
+                (listOf("已保存 $records 条记录") + extra).joinToString("；")
+            }
+            records > 0 && edits == 0 && deletes == 0 && actions.none { it in setOf("atlas.createView", "atlas.updateObject", "atlas.deleteObject", "atlas.layout", "atlas.setChartType", "atlas.setAppearance", "atlas.saveTheme", "atlas.resetTheme", "plan.manage", "recurring.manage") } -> "已保存 $records 条记录"
             edits > 0 && records == 0 && deletes == 0 && actions.all { it in setOf("atlas.editRecord", "atlas.editEvent", "atlas.createObject") } -> if (edits == 1) "记录已更新" else "已更新 $edits 条记录"
             deletes > 0 && records == 0 && edits == 0 && actions.all { it in setOf("atlas.deleteRecord", "atlas.deleteEvent") } -> if (deletes == 1) "已删除记录" else "已删除 $deletes 条记录"
             records > 0 && edits > 0 -> "已保存并更新相关记录"
@@ -694,8 +883,12 @@ class Actions(val store:AtlasStore) {
         return result
     }
 
-    private fun dispatchImpl(action:String,a:JSONObject,raw:String):JSONObject {
+    private fun dispatchImpl(rawAction:String,rawArgs:JSONObject,raw:String):JSONObject {
+        val (action, normalizedArgs) = normalizeCommitActionAndArgs(rawAction, rawArgs)
+        val a = if (action == rawAction) rawArgs else normalizedArgs
         when(action) {
+            "plan.manage" -> return AgentTools.executePlanTool(this, a)
+            "recurring.manage" -> return AgentTools.executeRecurringTool(this, a)
             EXPLORE_DATA -> return store.explore(a)
             EXPLORE_SOURCES -> return store.exploreSources(a)
             "atlas.writeFile" -> return store.writeWorkspaceFile(a)

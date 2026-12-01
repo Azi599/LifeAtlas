@@ -20,7 +20,8 @@ private data class AllocationInput(
     val title: String,
     val parentTitle: String,
     val span: RecordedSpan?,
-    val declaredSeconds: BigDecimal? = null
+    val declaredSeconds: BigDecimal? = null,
+    val localDate: LocalDate? = null
 )
 
 private fun AtlasStore.allocationInputs(
@@ -56,9 +57,10 @@ private fun AtlasStore.allocationInputs(
             val id = row.s("metric_id")
             val title = row.s("title")
             val parent = row.s("parent_title")
+            val rowDay = runCatching { LocalDate.parse(row.s("local_date")) }.getOrNull()
             val span = recordedSpan(row.s("start_at"), row.s("end_at"))
             if (span != null) {
-                span.clip(lower, upper)?.let { add(AllocationInput(id, title, parent, it)) }
+                span.clip(lower, upper)?.let { add(AllocationInput(id, title, parent, it, localDate = rowDay)) }
             } else if (row.s("local_date") in startDate..endDate) {
                 val config = JSONObject(row.s("config"))
                 val value = safeResolveRecordValue(row.s("value").toBigDecimalOrNull(),
@@ -66,7 +68,7 @@ private fun AtlasStore.allocationInputs(
                 val unit = config.s("unit")
                 val duration = value?.takeIf { it.signum() >= 0 && Units.isTime(unit) }
                     ?.let { Units.convert(it, unit, "秒") }
-                add(AllocationInput(id, title, parent, null, duration))
+                add(AllocationInput(id, title, parent, null, duration, localDate = rowDay))
             }
         }
         if (recordIds.isEmpty()) {
@@ -129,6 +131,65 @@ internal fun AtlasStore.timeComposition(from: LocalDate, to: LocalDate, zone: Zo
         }
         TimeComposition(timed, untimed)
     }
+
+/**
+ * 纯函数：将一个已裁剪的起止时间段按自然日切分，保证跨午夜区间准确归入各自自然日。
+ */
+internal fun splitSpanByLocalDate(span: RecordedSpan, zone: ZoneId): List<Pair<LocalDate, RecordedSpan>> {
+    if (!span.end.isAfter(span.start)) return emptyList()
+    val out = mutableListOf<Pair<LocalDate, RecordedSpan>>()
+    var cursor = span.start
+    while (cursor.isBefore(span.end)) {
+        val day = cursor.atZone(zone).toLocalDate()
+        val nextMidnight = day.plusDays(1).atStartOfDay(zone).toInstant()
+        val segEnd = if (span.end.isBefore(nextMidnight)) span.end else nextMidnight
+        if (segEnd.isAfter(cursor)) {
+            out.add(day to RecordedSpan(cursor, segEnd))
+        }
+        cursor = segEnd
+    }
+    return out
+}
+
+/**
+ * 为分析总览「时间分配」提供带完整日期轴的每日/每月总时长序列（单位：小时），
+ * 对有起止时间的记录按自然日切分并合并重叠段（与占用口径一致），同时累加纯时长记录。
+ */
+internal fun AtlasStore.dailyTimeSeries(
+    window: AnalysisWindow,
+    monthly: Boolean,
+    zone: ZoneId = ZoneId.systemDefault()
+): List<JSONObject> = synchronized(this) {
+    val inputs = allocationInputs(window.from, window.to, zone)
+    if (inputs.isEmpty()) return@synchronized emptyList()
+    val spansByDay = mutableMapOf<LocalDate, MutableList<RecordedSpan>>()
+    val declaredByDay = mutableMapOf<LocalDate, BigDecimal>()
+    inputs.forEach { item ->
+        val span = item.span
+        if (span != null) {
+            splitSpanByLocalDate(span, zone).forEach { (day, seg) ->
+                spansByDay.getOrPut(day) { mutableListOf() }.add(seg)
+            }
+        } else {
+            val day = item.localDate ?: return@forEach
+            val secs = item.declaredSeconds ?: return@forEach
+            if (secs.signum() > 0) {
+                declaredByDay[day] = (declaredByDay[day] ?: BigDecimal.ZERO).add(secs)
+            }
+        }
+    }
+    val allDays = spansByDay.keys + declaredByDay.keys
+    val hoursByDay = mutableMapOf<LocalDate, BigDecimal>()
+    allDays.forEach { day ->
+        val timedSecs = spansByDay[day]?.let(::unionSeconds) ?: BigDecimal.ZERO
+        val untimedSecs = declaredByDay[day] ?: BigDecimal.ZERO
+        val totalSecs = timedSecs.add(untimedSecs)
+        if (totalSecs.signum() > 0) {
+            hoursByDay[day] = totalSecs.divide(BigDecimal(3600), 2, java.math.RoundingMode.HALF_UP)
+        }
+    }
+    buildTimedSeriesPoints(hoursByDay, window, monthly)
+}
 
 internal fun AtlasStore.occupancy(args: JSONObject): JSONObject = synchronized(this) {
     fun ids(key: String): List<String> = args.optJSONArray(key)?.let { array ->

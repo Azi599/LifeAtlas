@@ -1513,6 +1513,40 @@ internal fun AtlasStore.dailySpending(from:String,to:String):JSONObject = synchr
         "dailySpending" to true,"emptyDays" to empty,"incompleteDays" to incomplete.size)
 }
 
+/**
+ * 纯函数：将收支日聚合值按角色转为正方向走势金额（expense 底层存负数，取反为正净支出；income 保持原值）。
+ */
+internal fun signedCashflowTrendDelta(role: String, cnyAmount: BigDecimal): BigDecimal =
+    if (role == "expense") cnyAmount.negate() else cnyAmount
+
+/**
+ * 为分析总览「收支」提供带完整日期轴的支出/收入趋势序列（自动按日或按月聚合，无 365 天限制，支出取正值直观展示）。
+ */
+internal fun AtlasStore.cashflowTrendSeries(
+    window: AnalysisWindow,
+    monthly: Boolean
+): Pair<List<JSONObject>, List<JSONObject>> = synchronized(this) {
+    val fromStr = window.from.toString()
+    val toStr = window.to.toString()
+    val expenseByDay = mutableMapOf<LocalDate, BigDecimal>()
+    val incomeByDay = mutableMapOf<LocalDate, BigDecimal>()
+    metrics().forEach { metric ->
+        val config = JSONObject(metric.s("config", "{}"))
+        val role = config.s("role")
+        if (role !in setOf("expense", "income")) return@forEach
+        val unit = config.s("unit")
+        if (Units.currency(unit) != "CNY") return@forEach
+        dailySeries(metric.s("id"), fromStr, toStr, "SUM").forEach { point ->
+            val day = runCatching { LocalDate.parse(point.s("date")) }.getOrNull() ?: return@forEach
+            val amount = point.s("value").toBigDecimalOrNull() ?: return@forEach
+            val delta = signedCashflowTrendDelta(role, Units.convert(amount, unit, "元"))
+            val target = if (role == "expense") expenseByDay else incomeByDay
+            target[day] = (target[day] ?: BigDecimal.ZERO).add(delta)
+        }
+    }
+    buildTimedSeriesPoints(expenseByDay, window, monthly) to buildTimedSeriesPoints(incomeByDay, window, monthly)
+}
+
 internal fun AtlasStore.cashflow(from: String,to: String,metricIds: Set<String> = emptySet()):List<JSONObject> {
     require(LocalDate.parse(from)<=LocalDate.parse(to)) {"日期范围有误"}
     val finance = query("SELECT id,title,config FROM atlas_objects WHERE type='METRIC' AND archived=0 ORDER BY title,id").filter { metricIds.isEmpty() || it.s("id") in metricIds }

@@ -151,7 +151,9 @@ internal fun AtlasStore.monthlyBudgetCny(): BigDecimal? =
 internal fun AtlasStore.saveRecurringRulesDirect(rules: List<RecurringRule>) = readDataset {
     val encoded = JSONArray(rules.map { it.toJson() }).toString()
     val db = writableDatabase
+    val nested = inAtlasTransaction()
     db.beginTransaction()
+    var nextEpoch: Long? = null
     try {
         val values = ContentValues().apply {
             put("id", PREF_RECURRING_RULES)
@@ -161,17 +163,23 @@ internal fun AtlasStore.saveRecurringRulesDirect(rules: List<RecurringRule>) = r
             put("updated_at", now())
         }
         db.insertWithOnConflict("atlas_preferences", null, values, SQLiteDatabase.CONFLICT_REPLACE)
-        val nextEpoch = AtlasMigration.bumpPersistedEpoch(db, currentEpoch() + 1L)
+        if (nested) {
+            notifyDirectMutationInTransaction()
+        } else {
+            nextEpoch = AtlasMigration.bumpPersistedEpoch(db, currentEpoch() + 1L)
+        }
         db.setTransactionSuccessful()
-        publishCommit(CommittedChange(uid(), nextEpoch, receiptIds = null))
     } finally {
         db.endTransaction()
     }
+    nextEpoch?.let { publishCommit(CommittedChange(uid(), it, receiptIds = null)) }
 }
 
 internal fun AtlasStore.saveMonthlyBudgetDirect(amount: BigDecimal?) = readDataset {
     val db = writableDatabase
+    val nested = inAtlasTransaction()
     db.beginTransaction()
+    var nextEpoch: Long? = null
     try {
         if (amount == null || amount.signum() <= 0) {
             db.delete("atlas_preferences", "key=?", arrayOf(PREF_MONTHLY_BUDGET_CNY))
@@ -185,12 +193,16 @@ internal fun AtlasStore.saveMonthlyBudgetDirect(amount: BigDecimal?) = readDatas
             }
             db.insertWithOnConflict("atlas_preferences", null, values, SQLiteDatabase.CONFLICT_REPLACE)
         }
-        val nextEpoch = AtlasMigration.bumpPersistedEpoch(db, currentEpoch() + 1L)
+        if (nested) {
+            notifyDirectMutationInTransaction()
+        } else {
+            nextEpoch = AtlasMigration.bumpPersistedEpoch(db, currentEpoch() + 1L)
+        }
         db.setTransactionSuccessful()
-        publishCommit(CommittedChange(uid(), nextEpoch, receiptIds = null))
     } finally {
         db.endTransaction()
     }
+    nextEpoch?.let { publishCommit(CommittedChange(uid(), it, receiptIds = null)) }
 }
 
 /** 极简晨曦星图月度预算水位线（用于分析总览「收支」行下方与预算页）。 */

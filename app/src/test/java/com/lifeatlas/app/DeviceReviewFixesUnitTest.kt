@@ -243,4 +243,150 @@ class DeviceReviewFixesUnitTest {
         val shiftedBack = shiftCustomWindow(custom7.from, custom7.to, -1)
         assertEquals(prev7, shiftedBack)
     }
+
+    @Test
+    fun timedSeriesPointsBuildDailyAndMonthlyBucketsWithDates() {
+        val window = AnalysisWindow(java.time.LocalDate.of(2026, 11, 25), java.time.LocalDate.of(2026, 12, 1))
+        val dailyMap = mapOf(
+            java.time.LocalDate.of(2026, 11, 20) to java.math.BigDecimal("99"), // 窗口外应过滤
+            java.time.LocalDate.of(2026, 11, 28) to java.math.BigDecimal("35.50"),
+            java.time.LocalDate.of(2026, 11, 30) to java.math.BigDecimal("12"),
+            java.time.LocalDate.of(2026, 12, 1) to java.math.BigDecimal("18.50")
+        )
+
+        val dailyPoints = buildTimedSeriesPoints(dailyMap, window, monthly = false)
+        assertEquals(3, dailyPoints.size)
+        assertEquals("2026-11-28", dailyPoints[0].getString("date"))
+        assertEquals("35.5", dailyPoints[0].getString("value"))
+        assertEquals("2026-12-01", dailyPoints[2].getString("date"))
+        assertEquals("18.5", dailyPoints[2].getString("value"))
+
+        val monthlyPoints = buildTimedSeriesPoints(dailyMap, window, monthly = true)
+        assertEquals(2, monthlyPoints.size)
+        assertEquals("2026-11-01", monthlyPoints[0].getString("date"))
+        assertEquals("47.5", monthlyPoints[0].getString("value"))
+        assertEquals("2026-12-01", monthlyPoints[1].getString("date"))
+        assertEquals("18.5", monthlyPoints[1].getString("value"))
+
+        assertFalse(shouldUseMonthlyBuckets(CUSTOM_PERIOD, window))
+        val longCustom = AnalysisWindow(java.time.LocalDate.of(2026, 1, 1), java.time.LocalDate.of(2026, 6, 1))
+        assertTrue(shouldUseMonthlyBuckets(CUSTOM_PERIOD, longCustom))
+    }
+
+    @Test
+    fun commitActionNormalizationMapsPlanAndRecurringAliases() {
+        val (act1, args1) = normalizeCommitActionAndArgs(
+            "plan.complete",
+            JSONObject().put("planId", "p1").put("evidence", "今日睡眠 424 分钟达标")
+        )
+        assertEquals("plan.manage", act1)
+        assertEquals("complete", args1.getString("mode"))
+        assertEquals("p1", args1.getString("planId"))
+
+        val (act2, args2) = normalizeCommitActionAndArgs(
+            "manage_plans",
+            JSONObject().put("mode", "create").put("title", "每日阅读")
+        )
+        assertEquals("plan.manage", act2)
+        assertEquals("create", args2.getString("mode"))
+
+        val (act3, args3) = normalizeCommitActionAndArgs(
+            "plan.createReward",
+            JSONObject().put("title", "买一束花").put("costPoints", 100)
+        )
+        assertEquals("plan.manage", act3)
+        assertEquals("create_reward", args3.getString("mode"))
+
+        val (act4, args4) = normalizeCommitActionAndArgs(
+            "budget.set",
+            JSONObject().put("amount", "2500")
+        )
+        assertEquals("recurring.manage", act4)
+        assertEquals("set_budget", args4.getString("mode"))
+        assertEquals("2500", args4.getString("budgetCny"))
+
+        val (act5, args5) = normalizeCommitActionAndArgs(
+            "manage_recurring",
+            JSONObject().put("mode", "save_rule").put("title", "房租").put("amount", "1800")
+        )
+        assertEquals("recurring.manage", act5)
+        assertEquals("save_rule", args5.getString("mode"))
+
+        // 模拟真机截图场景：commit_plan 中混入 atlas.editRecord + plan.complete，应自动归一化
+        val rawCommit = JSONObject()
+            .put("title", "更新今日睡眠总时长并通过睡眠打卡")
+            .put(
+                "steps",
+                JSONArray()
+                    .put(JSONObject().put("actionId", "atlas.editRecord").put("args", JSONObject().put("id", "r1").put("value", "424")))
+                    .put(JSONObject().put("actionId", "plan.complete").put("args", JSONObject().put("planId", "p_sleep").put("evidence", "补觉后共424分钟")))
+            )
+        val normalizedPlan = AgentTools.normalizeCommitPlan(rawCommit)
+        val normSteps = normalizedPlan.getJSONArray("steps")
+        assertEquals("s1", normSteps.getJSONObject(0).getString("stepId"))
+        assertEquals("atlas.editRecord", normSteps.getJSONObject(0).getString("actionId"))
+        assertEquals("s2", normSteps.getJSONObject(1).getString("stepId"))
+        assertEquals("plan.manage", normSteps.getJSONObject(1).getString("actionId"))
+        assertEquals("complete", normSteps.getJSONObject(1).getJSONObject("args").getString("mode"))
+    }
+
+    @Test
+    fun planAndRecurringStepPreviewShowsClearChineseSummary() {
+        val (title1, details1) = formatPlanOrRecurringStepPreview(
+            actionId = "plan.manage",
+            args = JSONObject().put("mode", "complete").put("planId", "p_sleep").put("evidence", "午休补觉后共 424 分钟达标"),
+            previewMeta = JSONObject().put("title", "每天睡眠7小时").put("rewardPoints", 20)
+        )
+        assertEquals("计划打卡 · 每天睡眠7小时", title1)
+        assertTrue(details1.any { it.contains("午休补觉后共 424 分钟达标") })
+        assertTrue(details1.any { it.contains("+20 星辉") })
+
+        val (title2, details2) = formatPlanOrRecurringStepPreview(
+            actionId = "plan.create",
+            args = JSONObject().put("title", "每天喝水2L").put("kind", "daily").put("rewardPoints", 15).put("penaltyPoints", 10).put("criteria", "需截图")
+        )
+        assertEquals("新建每日计划 · 每天喝水2L", title2)
+        assertTrue(details2.any { it.contains("+15 星辉") && it.contains("-10 星辉") })
+        assertTrue(details2.any { it.contains("验收标准：需截图") })
+
+        val (title3, details3) = formatPlanOrRecurringStepPreview(
+            actionId = "recurring.manage",
+            args = JSONObject().put("mode", "set_budget").put("budgetCny", "3000")
+        )
+        assertEquals("设置月度支出预算", title3)
+        assertEquals(listOf("每月 3000 元"), details3)
+
+        assertEquals("计划管理", actionName("plan.manage"))
+        assertEquals("周期账单与预算", actionName("recurring.manage"))
+    }
+
+    @Test
+    fun cashflowTrendSignMonthlyFilterAndOvernightSplitAreConsistent() {
+        // 支出底层存负数，走势图需取反为正净支出；退款正数冲减净支出；收入保持正数
+        assertEquals(java.math.BigDecimal("35.50"), signedCashflowTrendDelta("expense", java.math.BigDecimal("-35.50")))
+        assertEquals(java.math.BigDecimal("-5.00"), signedCashflowTrendDelta("expense", java.math.BigDecimal("5.00")))
+        assertEquals(java.math.BigDecimal("120.00"), signedCashflowTrendDelta("income", java.math.BigDecimal("120.00")))
+
+        // 自选跨月超 95 天（月中起始）按月展示时，过滤起点应对齐月初 1 日避免首月数据丢失
+        val midMonthStart = java.time.LocalDate.of(2026, 8, 15)
+        assertEquals(java.time.LocalDate.of(2026, 8, 1), trendFilterStart(midMonthStart, monthly = true, heat = false))
+        assertEquals(midMonthStart, trendFilterStart(midMonthStart, monthly = true, heat = true))
+        assertEquals(midMonthStart, trendFilterStart(midMonthStart, monthly = false, heat = false))
+
+        // 跨午夜计时按自然日切分，且重叠时段经 unionSeconds 不重复累加
+        val zone = java.time.ZoneId.of("Asia/Shanghai")
+        val s1 = java.time.LocalDateTime.of(2026, 11, 30, 23, 0).atZone(zone).toInstant()
+        val e1 = java.time.LocalDateTime.of(2026, 12, 1, 1, 30).atZone(zone).toInstant()
+        val parts = splitSpanByLocalDate(RecordedSpan(s1, e1), zone)
+        assertEquals(2, parts.size)
+        assertEquals(java.time.LocalDate.of(2026, 11, 30), parts[0].first)
+        assertEquals(0, secondsBetween(parts[0].second.start, parts[0].second.end).compareTo(java.math.BigDecimal("3600")))
+        assertEquals(java.time.LocalDate.of(2026, 12, 1), parts[1].first)
+        assertEquals(0, secondsBetween(parts[1].second.start, parts[1].second.end).compareTo(java.math.BigDecimal("5400")))
+
+        val overlapStart = java.time.LocalDateTime.of(2026, 12, 1, 0, 30).atZone(zone).toInstant()
+        val overlapEnd = java.time.LocalDateTime.of(2026, 12, 1, 2, 0).atZone(zone).toInstant()
+        val mergedSecs = unionSeconds(listOf(parts[1].second, RecordedSpan(overlapStart, overlapEnd)))
+        assertEquals(0, mergedSecs!!.compareTo(java.math.BigDecimal("7200")))
+    }
 }

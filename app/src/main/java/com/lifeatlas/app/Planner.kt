@@ -387,6 +387,39 @@ class Planner(private val actions: Actions) {
                         val validPlan = tryCommit.getOrThrow()
                         val inlineOk = canExecuteInline?.invoke(validPlan) == true
                         if (!inlineOk) {
+                            // 若同轮并行发起了写模式的 manage_plans / manage_recurring，合并进同一核对卡原子提交，避免丢步
+                            val peerMutations = turn.toolCalls.filter {
+                                it.id != commitCall.id && it.name in setOf("manage_plans", "manage_recurring")
+                            }
+                            if (peerMutations.isNotEmpty()) {
+                                val merged = validPlan.copyJson()
+                                val stepsArr = merged.optJSONArray("steps") ?: JSONArray().also { merged.put("steps", it) }
+                                val existingIds = stepsArr.objects().map { it.s("stepId") }.toMutableSet()
+                                val existingSignatures = stepsArr.objects().map { st ->
+                                    val stArgs = st.optJSONObject("args") ?: JSONObject()
+                                    val targetKey = stArgs.s("planId").ifBlank { stArgs.s("ruleId") }.ifBlank { stArgs.s("title") }.trim().lowercase()
+                                    "${st.s("actionId")}|${stArgs.s("mode").trim().lowercase()}|$targetKey"
+                                }.toMutableSet()
+                                var addedAny = false
+                                peerMutations.forEachIndexed { idx, pCall ->
+                                    val pArgs = runCatching { parseToolArgs(pCall.argumentsRaw) }.getOrNull() ?: return@forEachIndexed
+                                    val pMode = pArgs.s("mode", "list").trim().lowercase()
+                                    if (pMode in setOf("list", "stats")) return@forEachIndexed
+                                    val canonicalAct = if (pCall.name == "manage_plans") "plan.manage" else "recurring.manage"
+                                    val boundPeerArgs = bindings.bindArgs(canonicalAct, pArgs)
+                                    val targetKey = boundPeerArgs.s("planId").ifBlank { boundPeerArgs.s("ruleId") }.ifBlank { boundPeerArgs.s("title") }.trim().lowercase()
+                                    val sig = "$canonicalAct|$pMode|$targetKey"
+                                    if (!existingSignatures.add(sig)) return@forEachIndexed
+                                    var stepId = "p${idx + 1}"
+                                    while (stepId in existingIds) stepId += "_"
+                                    existingIds.add(stepId)
+                                    stepsArr.put(obj("stepId" to stepId, "actionId" to canonicalAct, "args" to boundPeerArgs))
+                                    addedAny = true
+                                }
+                                if (addedAny && runCatching { actions.validateProposedPlan(merged) }.isSuccess) {
+                                    return attachReasoning(merged)
+                                }
+                            }
                             return attachReasoning(validPlan)
                         }
                         // 在同一 Agent 线程中原子落库并核验真实结果（解决盲写脱节与连环任务）
@@ -705,7 +738,11 @@ class Planner(private val actions: Actions) {
             }
             plan.put("options", JSONArray(choices))
         } else {
-            plan.getJSONArray("steps").objects().forEach { it.remove("review") }
+            plan.getJSONArray("steps").objects().forEach {
+                it.remove("review")
+                it.remove("planPreview")
+                it.remove("recurringPreview")
+            }
             val objects = context.optJSONArray("objects")?.objects().orEmpty()
             val sources = context.optJSONArray("imageSources")?.objects().orEmpty()
             PlanReview.assignMetricChoices(plan, sources.joinToString("\n") { it.s("text") }.ifBlank { input }, objects)
@@ -766,6 +803,7 @@ class Planner(private val actions: Actions) {
         appendLine("- atlas.writeFile: {id?, name, content, append?:true, mimeType?, encoding?:\"UTF8\"|\"BASE64\", queries?:[{key,actionId,args,days?}]}（动态报告可用 {{key.cells.cellId.value}} 与 {{evidence:key.cellId}}）")
         appendLine("- atlas.workflow / atlas.setWorkflowStatus / atlas.deleteWorkflow / atlas.setActivityDefinition / atlas.setPreference / atlas.setQuickRecord")
         appendLine("- reminder.save: {id?, title, date, time:\"HH:mm\", daily?, repeatRule?:\"WEEKLY:1,3,5\"|\"MONTHLY:15\", alarmMode?:true|false(默认true真闹铃), metricId?, quickValue?} / reminder.toggle / reminder.delete")
+        appendLine("- plan.manage: {mode:\"complete\"|\"create\"|\"update\"|\"fail\"|\"makeup\"|\"freeze\"|\"excuse\"|\"delete\"|\"create_reward\"|\"redeem_reward\"|\"delete_reward\", planId?, title?, evidence?, ...} / recurring.manage: {mode:\"set_budget\"|\"clear_budget\"|\"save_rule\"|\"delete_rule\", ...}（可单独调用 manage_plans/manage_recurring，也可在图片核对或记录写入时放入 commit_plan 一起原子提交）")
         appendLine("- time.start: {metricId?|title, reminderMinutes?} / time.pause / time.resume / time.stop: {timerId, trimMinutes?}")
         appendLine("- atlas.setAppearance / atlas.resetTheme / atlas.navigate / system.undo / system.redo")
         appendLine("提示：账户实测余额请用 role=\"balance\"、kind=\"SNAPSHOT\"、unit=\"元\"；收支用 role=\"income\"/\"expense\"、kind=\"CHANGE\"。记收支时若能从用户表达、默认账户偏好或长期记忆确定资金账户，请在 atlas.record 显式传入 account，确保收支统计与账户存款严格一致；若用户约定日常默认扣款/入账账户，请同时用 atlas.setPreference 写入 key=\"default_account_name\"。写完需要顺便查最新推算余额时，可把 finance.balance 放在同一个 steps 末尾并设 summarize=true。")

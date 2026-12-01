@@ -412,6 +412,83 @@ import org.json.JSONObject
                     Text(value.s("message","已启用，后续记录满足条件时将自动执行"),style=MaterialTheme.typography.bodySmall)
                 }
             }
+            val isPlanReceipt = value.s("message").isNotBlank() && (
+                value.optBoolean("completed") || value.optBoolean("toggled") ||
+                    value.optBoolean("created") || value.optBoolean("updated") ||
+                    value.optBoolean("failed") || value.optBoolean("madeUp") ||
+                    value.optBoolean("excused") || value.optBoolean("frozen") ||
+                    value.optBoolean("globalVacation") || value.optBoolean("deleted") ||
+                    value.optBoolean("createdReward") || value.optBoolean("redeemed") ||
+                    value.optBoolean("deletedReward")
+                ) && (value.has("planId") || value.has("plan") || value.has("starlightPoints") ||
+                value.has("reward") || value.has("rewardId") || value.has("globalVacation"))
+            if (isPlanReceipt) {
+                val colors = MaterialTheme.colorScheme
+                val delta = value.optInt("delta", 0)
+                val starlight = if (value.has("starlightPoints")) value.optInt("starlightPoints") else null
+                OutlinedCard(Modifier.fillMaxWidth()) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        AtlasIconBadge(
+                            symbol = AtlasSymbol.Plan,
+                            tint = colors.primary,
+                            containerColor = colors.primaryContainer.copy(alpha = 0.65f),
+                            size = 34.dp,
+                            iconSize = 18.dp
+                        )
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(value.s("message"), style = MaterialTheme.typography.titleSmall)
+                            if (starlight != null) {
+                                Text(
+                                    "当前星辉 $starlight",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.onSurfaceVariant
+                                )
+                            }
+                        }
+                        if (delta != 0) {
+                            val badgeColor = if (delta > 0) colors.primary else colors.error
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = badgeColor.copy(alpha = 0.12f)
+                            ) {
+                                Text(
+                                    text = if (delta > 0) "+$delta 星辉" else "$delta 星辉",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = badgeColor,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            val isRecurringReceipt = value.s("message").isNotBlank() && (
+                value.optBoolean("savedBudget") || value.optBoolean("clearedBudget") ||
+                    value.optBoolean("savedRule") || value.optBoolean("deletedRule")
+                )
+            if (isRecurringReceipt) {
+                val colors = MaterialTheme.colorScheme
+                OutlinedCard(Modifier.fillMaxWidth()) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        AtlasIconBadge(
+                            symbol = AtlasSymbol.Change,
+                            tint = colors.tertiary,
+                            containerColor = colors.tertiary.copy(alpha = 0.14f),
+                            size = 34.dp,
+                            iconSize = 18.dp
+                        )
+                        Text(value.s("message"), style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                    }
+                }
+            }
             if (inlineSaveInsight && savableRequest != null && onSaveInsight != null &&
                 (value.optBoolean("exploration") || value.has("method") || value.has("cashflow") ||
                     value.has("pearson") || value.optBoolean("balanceProjection") || value.optBoolean("spendingShare"))) {

@@ -47,6 +47,42 @@ internal fun shiftCustomWindow(from: LocalDate, to: LocalDate, direction: Long):
 }
 
 /**
+ * 将按自然日汇总的数值映射转换为可供 Trend 渲染的有序时间序列（按日或按月聚合，保持完整日期键）。
+ * 仅保留有真实记录的桶，不伪造 0 值点；monthly=true 时使用每月 1 日作为桶日期键。
+ */
+internal fun buildTimedSeriesPoints(
+    dailyTotals: Map<LocalDate, BigDecimal>,
+    window: AnalysisWindow,
+    monthly: Boolean
+): List<JSONObject> {
+    if (dailyTotals.isEmpty()) return emptyList()
+    val filtered = dailyTotals.entries
+        .filter { (d, _) -> !d.isBefore(window.from) && !d.isAfter(window.to) }
+    if (filtered.isEmpty()) return emptyList()
+    val grouped = if (monthly) {
+        val byMonth = linkedMapOf<LocalDate, BigDecimal>()
+        filtered.sortedBy { it.key }.forEach { (d, v) ->
+            val bucket = d.withDayOfMonth(1)
+            byMonth[bucket] = (byMonth[bucket] ?: BigDecimal.ZERO).add(v)
+        }
+        byMonth.entries.sortedBy { it.key }
+    } else {
+        filtered.sortedBy { it.key }
+    }
+    return grouped.map { (bucketDate, value) ->
+        obj(
+            "date" to bucketDate.toString(),
+            "value" to value.stripTrailingZeros().toPlainString()
+        )
+    }
+}
+
+internal fun shouldUseMonthlyBuckets(period: String, window: AnalysisWindow): Boolean {
+    val days = (window.to.toEpochDay() - window.from.toEpochDay() + 1L).coerceAtLeast(1L)
+    return period == "年" || days > 95L
+}
+
+/**
  * 判断当前分析窗口是否为「尚未走完的当期」（例如周一查看本周、每月 1 号查看本月、年中查看今年）。
  * 此类窗口若直接与上一完整周期（7 天 / 30 天 / 365 天）对比会严重失真，应改为同期对比（To-Date）。
  */

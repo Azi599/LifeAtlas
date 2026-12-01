@@ -107,7 +107,7 @@ fun MetricPanel(
             )
         )
     }
-    LaunchedEffect(metricId, config, window, monthly, mode, revision, state.datasetEpoch, running) {
+    LaunchedEffect(metricId, config, period, window, monthly, mode, revision, state.datasetEpoch, running) {
         do {
             val expectedEpoch = vm.store.currentEpoch()
             try {

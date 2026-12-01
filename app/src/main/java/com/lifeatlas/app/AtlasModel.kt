@@ -1056,6 +1056,10 @@ class AtlasModel(app:Application):AndroidViewModel(app) {
             }
             val result = actions.execute(command, confirmed && !fromChoice)
             if (result.s("status") == "DONE") {
+                val executedActionIds = command.optJSONArray("steps")?.objects()?.map { it.s("actionId") }.orEmpty()
+                if (executedActionIds.any { it == "plan.manage" || it.startsWith("reminder.") }) {
+                    syncReminderAlarms()
+                }
                 val plannedReply = command.s("reply").trim()
                 if (plannedReply.isNotBlank() && result.s("answer").isBlank()) {
                     result.put("answer", plannedReply)

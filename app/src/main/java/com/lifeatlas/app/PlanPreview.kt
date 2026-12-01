@@ -146,6 +146,118 @@ internal fun batchUpdateRecordMetric(plan: JSONObject, metricId: String): JSONOb
 }
 
 /**
+ * 纯函数：将 plan.manage / recurring.manage 步骤格式化为清晰的中文预览主标题与副详情行。
+ */
+internal fun formatPlanOrRecurringStepPreview(
+    actionId: String,
+    args: JSONObject,
+    previewMeta: JSONObject? = null
+): Pair<String, List<String>> {
+    val (canonical, a) = normalizeCommitActionAndArgs(actionId, args)
+    val mode = a.s("mode", "list").trim().lowercase()
+    if (canonical == "plan.manage") {
+        val targetTitle = previewMeta?.s("title").orEmpty().ifBlank { a.s("title").trim() }
+        val details = mutableListOf<String>()
+        val header = when (mode) {
+            "complete", "done", "checkin", "check_in" -> {
+                a.s("evidence").trim().takeIf(String::isNotBlank)?.let { details.add("核验依据：$it") }
+                a.s("targetDate").trim().takeIf(String::isNotBlank)?.let { details.add("日期：$it") }
+                val rp = previewMeta?.optInt("rewardPoints", 0) ?: 0
+                if (rp > 0) details.add("预计奖励 +$rp 星辉")
+                if (targetTitle.isNotBlank()) "计划打卡 · $targetTitle" else "计划打卡"
+            }
+            "toggle", "uncomplete", "revoke", "undo_complete" -> {
+                a.s("targetDate").trim().takeIf(String::isNotBlank)?.let { details.add("日期：$it") }
+                if (targetTitle.isNotBlank()) "调整打卡状态 · $targetTitle" else "调整计划打卡状态"
+            }
+            "create", "add" -> {
+                val kind = PlanKind.fromId(a.s("kind", "once"))
+                val rp = a.optInt("rewardPoints", 20).coerceIn(1, 5000)
+                val pp = a.optInt("penaltyPoints", 15).coerceIn(0, 5000)
+                details.add("完成 +$rp 星辉 · 未完成 -$pp 星辉")
+                a.s("criteria").ifBlank { a.s("note") }.trim().takeIf(String::isNotBlank)?.let {
+                    details.add("验收标准：$it")
+                }
+                a.s("reminderTime").trim().takeIf(String::isNotBlank)?.let { details.add("提醒时间：$it") }
+                if (targetTitle.isNotBlank()) "新建${kind.label} · $targetTitle" else "新建${kind.label}"
+            }
+            "update", "edit" -> {
+                a.s("newTitle").trim().takeIf(String::isNotBlank)?.let { details.add("新名称：$it") }
+                a.s("criteria").ifBlank { a.s("note") }.trim().takeIf(String::isNotBlank)?.let {
+                    details.add("验收标准：$it")
+                }
+                if (a.has("reminderTime")) {
+                    val rt = a.s("reminderTime").trim()
+                    details.add(if (rt.isNotBlank()) "提醒时间：$rt" else "关闭计划提醒")
+                }
+                if (targetTitle.isNotBlank()) "修改计划 · $targetTitle" else "修改计划"
+            }
+            "fail", "miss", "give_up" -> {
+                a.s("evidence").trim().takeIf(String::isNotBlank)?.let { details.add("说明：$it") }
+                val pp = previewMeta?.optInt("penaltyPoints", 0) ?: 0
+                if (pp > 0) details.add("将扣除 $pp 星辉")
+                if (targetTitle.isNotBlank()) "记为未完成 · $targetTitle" else "记为未完成"
+            }
+            "makeup" -> {
+                a.s("targetDate").trim().takeIf(String::isNotBlank)?.let { details.add("补记期次：$it") }
+                if (targetTitle.isNotBlank()) "补记漏卡 · $targetTitle" else "补记历史漏卡"
+            }
+            "excuse", "refund_leave" -> {
+                a.s("targetDate").trim().takeIf(String::isNotBlank)?.let { details.add("请假期次：$it") }
+                if (targetTitle.isNotBlank()) "漏卡转请假 · $targetTitle" else "漏卡转请假"
+            }
+            "freeze", "vacation", "leave" -> {
+                val until = a.s("untilDate").trim()
+                details.add(if (until.isNotBlank()) "冻结至 $until（期间免扣分、保连胜）" else "恢复正常打卡")
+                if (targetTitle.isNotBlank()) "计划请假 · $targetTitle" else "全局休假模式"
+            }
+            "delete", "remove" -> {
+                if (targetTitle.isNotBlank()) "删除计划 · $targetTitle" else "删除计划"
+            }
+            "create_reward" -> {
+                val cost = a.optInt("costPoints", 0)
+                if (cost > 0) details.add("兑换需 $cost 星辉")
+                if (targetTitle.isNotBlank()) "新增星辉心愿 · $targetTitle" else "新增星辉心愿"
+            }
+            "redeem_reward" -> {
+                val cost = previewMeta?.optInt("costPoints", 0) ?: 0
+                if (cost > 0) details.add("消耗 $cost 星辉")
+                if (targetTitle.isNotBlank()) "兑换星辉心愿 · $targetTitle" else "兑换星辉心愿"
+            }
+            "delete_reward" -> {
+                if (targetTitle.isNotBlank()) "删除星辉心愿 · $targetTitle" else "删除星辉心愿"
+            }
+            else -> if (targetTitle.isNotBlank()) "计划管理 · $targetTitle" else "计划管理"
+        }
+        return header to details
+    }
+    if (canonical == "recurring.manage") {
+        val ruleTitle = previewMeta?.s("title").orEmpty().ifBlank { a.s("title").trim() }
+        val details = mutableListOf<String>()
+        val header = when (mode) {
+            "set_budget" -> {
+                a.s("budgetCny").trim().takeIf(String::isNotBlank)?.let { details.add("每月 $it 元") }
+                "设置月度支出预算"
+            }
+            "clear_budget" -> "清除月度支出预算"
+            "save_rule", "create", "update" -> {
+                val day = previewMeta?.optInt("dayOfMonth", 0)?.takeIf { it > 0 } ?: a.optInt("dayOfMonth", 1)
+                val amt = previewMeta?.s("amount").orEmpty().ifBlank { a.s("amount").trim() }
+                if (amt.isNotBlank()) details.add("每月 $day 日 · $amt 元")
+                a.s("account").trim().takeIf(String::isNotBlank)?.let { details.add("账户：$it") }
+                if (ruleTitle.isNotBlank()) "保存周期账单 · $ruleTitle" else "保存周期账单"
+            }
+            "delete_rule", "delete" -> {
+                if (ruleTitle.isNotBlank()) "删除周期账单 · $ruleTitle" else "删除周期账单"
+            }
+            else -> if (ruleTitle.isNotBlank()) "周期账单与预算 · $ruleTitle" else "周期账单与预算"
+        }
+        return header to details
+    }
+    return actionName(canonical) to emptyList()
+}
+
+/**
  * 纯函数：移除指定索引的一条待核对记录（用于剔除 OCR 误识别行，至少保留 1 条记录）。
  */
 internal fun removeRecordStepAt(plan: JSONObject, stepIndex: Int): JSONObject {
@@ -549,6 +661,24 @@ private fun ZoomableReceiptPreview(
                         Text(a.s("title"), style = MaterialTheme.typography.titleMedium)
                         val schedule = if (a.optBoolean("daily")) "每天 ${a.s("time")}" else "${a.s("date")} · ${a.s("time")}"
                         Text(schedule, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                        if (index != steps.lastIndex) HorizontalDivider(color = colors.outlineVariant)
+                    }
+                } else if (step.s("actionId") in setOf("plan.manage", "recurring.manage") ||
+                    normalizeCommitActionAndArgs(step.s("actionId"), a).first in setOf("plan.manage", "recurring.manage")
+                ) {
+                    val previewMeta = step.optJSONObject("planPreview") ?: step.optJSONObject("recurringPreview")
+                    val (header, details) = formatPlanOrRecurringStepPreview(step.s("actionId"), a, previewMeta)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(header, style = MaterialTheme.typography.titleSmall)
+                        details.forEach { line ->
+                            val isRewardLine = line.startsWith("预计奖励")
+                            Text(
+                                line,
+                                style = if (isRewardLine) MaterialTheme.typography.labelMedium else MaterialTheme.typography.bodySmall,
+                                color = if (isRewardLine) colors.primary else colors.onSurfaceVariant
+                            )
+                        }
+                        if (index != steps.lastIndex) HorizontalDivider(color = colors.outlineVariant)
                     }
                 } else if(step.s("actionId")=="finance.transfer") {
                     val from=objects.firstOrNull{it.s("id")==a.s("fromMetricId")}
@@ -557,6 +687,7 @@ private fun ZoomableReceiptPreview(
                     Text("转账 · ${a.s("amount")} $unit",style=MaterialTheme.typography.titleSmall)
                     Text("${from?.s("title") ?: "转出账户"} → ${to?.s("title") ?: "转入账户"}")
                     Text(a.s("date"))
+                    if (index != steps.lastIndex) HorizontalDivider(color = colors.outlineVariant)
                 } else if(step.has("review")) {
                     val review=step.getJSONObject("review")
                     Text(actionName(step.s("actionId"))+" · "+review.s("title"),style=MaterialTheme.typography.titleSmall)
@@ -572,14 +703,15 @@ private fun ZoomableReceiptPreview(
                     a.optJSONObject("fields")?.let{changed->
                         changed.keys().forEach{field->Text("$field：${review.optJSONObject("fields")?.s(field,"空") ?: "空"} → ${changed.s(field,"空")}")}
                     }
-                    HorizontalDivider()
+                    if (index != steps.lastIndex) HorizontalDivider(color = colors.outlineVariant)
                 } else {
                     val label = when {
                         edited.optBoolean("imageImport") && step.s("actionId")=="atlas.createObject" && a.s("type")=="METRIC" ->
                             "保存到新建的「${a.s("title")}」"
-                        else -> "${actionName(step.s("actionId"))} ${a.s("title")}"
+                        else -> "${actionName(step.s("actionId"))} ${a.s("title")}".trim()
                     }
                     Text(label)
+                    if (index != steps.lastIndex) HorizontalDivider(color = colors.outlineVariant)
                 }
             }
             if(!needsMetricSelection) {
@@ -636,7 +768,7 @@ private fun ZoomableReceiptPreview(
                     onClick={
                     val invalid=steps.filter{it.s("actionId")=="atlas.record"}.firstOrNull{val a=it.optJSONObject("args") ?: JSONObject();runCatching{LocalDate.parse(a.s("date"))}.isFailure || (a.s("value").isNotBlank() && a.s("value").toBigDecimalOrNull()==null)}
                     if(invalid!=null)validation="请检查记录的数值和发生日期" else {val confirmed=edited.copyJson();if(historyMode.isNotBlank())confirmed.getJSONArray("steps").objects().forEach{it.optJSONObject("args")?.optJSONObject("manifest")?.put("historyMode",historyMode)};onConfirm(confirmed)}
-                }){Text(if(busy)"正在保存…" else if(error.isNotBlank())"重试保存" else if(missingAmounts>0)"保留空值并保存" else if(hasRecords || steps.any { it.s("actionId") == "reminder.save" })"确认保存" else "确认执行")}
+                }){Text(if(busy)"正在保存…" else if(error.isNotBlank())"重试保存" else if(missingAmounts>0)"保留空值并保存" else if(hasRecords || steps.any { it.s("actionId") in setOf("reminder.save", "atlas.editRecord", "plan.manage", "recurring.manage") })"确认保存" else "确认执行")}
                 }
             }
         }

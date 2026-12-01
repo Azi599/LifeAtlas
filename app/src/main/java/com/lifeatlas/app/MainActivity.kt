@@ -2054,7 +2054,30 @@ fun kindName(s:String)=mapOf("SNAPSHOT" to "逐次测量","CHANGE" to "逐笔累
         )
     }
 }
-fun actionName(id:String)=mapOf("atlas.createObject" to "创建对象","atlas.updateObject" to "修改对象","atlas.record" to "记录数据","atlas.editRecord" to "修改记录","atlas.deleteRecord" to "删除记录","atlas.restoreRecord" to "恢复记录","atlas.deleteObject" to "归档","atlas.query" to "查询记录","atlas.aggregate" to "统计数据","atlas.report" to "生成报告","atlas.createView" to "创建页面","atlas.layout" to "调整分析图表","finance.transfer" to "转账","time.start" to "开始计时","time.stop" to "结束计时")[id] ?: "执行操作"
+fun actionName(id:String)=mapOf(
+    "atlas.createObject" to "创建对象",
+    "atlas.updateObject" to "修改对象",
+    "atlas.record" to "记录数据",
+    "atlas.editRecord" to "修改记录",
+    "atlas.deleteRecord" to "删除记录",
+    "atlas.restoreRecord" to "恢复记录",
+    "atlas.deleteObject" to "归档",
+    "atlas.query" to "查询记录",
+    "atlas.aggregate" to "统计数据",
+    "atlas.report" to "生成报告",
+    "atlas.createView" to "创建页面",
+    "atlas.layout" to "调整分析图表",
+    "atlas.writeFile" to "写入文件",
+    "atlas.deleteFile" to "删除文件",
+    "finance.transfer" to "转账",
+    "time.start" to "开始计时",
+    "time.stop" to "结束计时",
+    "reminder.save" to "保存提醒",
+    "reminder.toggle" to "切换提醒",
+    "reminder.delete" to "删除提醒",
+    "plan.manage" to "计划管理",
+    "recurring.manage" to "周期账单与预算"
+)[id] ?: "执行操作"
 
 
 fun formatInstant(value:String,zone:String=java.time.ZoneId.systemDefault().id):String=runCatching{java.time.Instant.parse(value).atZone(java.time.ZoneId.of(zone)).format(java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm"))}.getOrDefault(value)

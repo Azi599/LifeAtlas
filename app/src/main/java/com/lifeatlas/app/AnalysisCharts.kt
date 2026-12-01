@@ -158,14 +158,18 @@ internal class ChartEntrance {
     }
 }
 
+internal fun trendFilterStart(start: LocalDate, monthly: Boolean, heat: Boolean): LocalDate =
+    if (monthly && !heat) start.withDayOfMonth(1) else start
+
 private data class PlotPoint(val day: LocalDate, val value: BigDecimal, val scalar: Double, val count: Long?)
 
 private data class PlotDomain(val start: LocalDate, val end: LocalDate, val monthly: Boolean) {
-    fun slot(day: LocalDate): Long = if (monthly) (day.year - start.year) * 12L + day.monthValue - start.monthValue
+    private val monthAnchor: LocalDate = start.withDayOfMonth(1)
+    fun slot(day: LocalDate): Long = if (monthly) (day.year - monthAnchor.year) * 12L + day.monthValue - monthAnchor.monthValue
         else day.toEpochDay() - start.toEpochDay()
     val length = (slot(end) + 1).coerceAtLeast(1)
     fun position(day: LocalDate): Float = ((slot(day) + .5) / length).toFloat()
-    fun dateAt(slot: Long): LocalDate = if (monthly) start.plusMonths(slot) else start.plusDays(slot)
+    fun dateAt(slot: Long): LocalDate = if (monthly) monthAnchor.plusMonths(slot) else start.plusDays(slot)
     fun label(day: LocalDate): String = if (monthly) "${day.monthValue}月" else day.format(pointDate)
 }
 
@@ -210,7 +214,8 @@ fun Trend(
     val end = to ?: all.last().day
     val start = (from ?: all.first().day).let { if (heat) maxOf(it, end.minusDays(365)) else it }
     if (start > end) return
-    val data = remember(all, start, end) { all.filter { it.day in start..end } }
+    val filterStart = trendFilterStart(start, monthly, heat)
+    val data = remember(all, filterStart, end) { all.filter { it.day in filterStart..end } }
     if (data.isEmpty()) {
         Text("图表范围内暂无数值", color = MaterialTheme.colorScheme.onSurfaceVariant)
         return

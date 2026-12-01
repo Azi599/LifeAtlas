@@ -1159,16 +1159,21 @@ internal fun AtlasStore.deletePlanReminderIfExists(reminderId: String) {
 
 private inline fun <T> AtlasStore.runPlanTx(crossinline block: (SQLiteDatabase) -> T): T = readDataset {
     val db = writableDatabase
+    val nested = inAtlasTransaction()
     db.beginTransaction()
     var result: T
-    val nextEpoch: Long
+    var nextEpoch: Long? = null
     try {
         result = block(db)
-        nextEpoch = AtlasMigration.bumpPersistedEpoch(db, currentEpoch() + 1L)
+        if (nested) {
+            notifyDirectMutationInTransaction()
+        } else {
+            nextEpoch = AtlasMigration.bumpPersistedEpoch(db, currentEpoch() + 1L)
+        }
         db.setTransactionSuccessful()
     } finally {
         db.endTransaction()
     }
-    publishCommit(CommittedChange(uid(), nextEpoch, receiptIds = null))
+    nextEpoch?.let { publishCommit(CommittedChange(uid(), it, receiptIds = null)) }
     result
 }
