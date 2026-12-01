@@ -47,13 +47,20 @@ fun MetricPanel(
     val fields = remember(config) { config.optJSONArray("fields")?.objects().orEmpty() }
     var period by rememberSaveable(metricId) { mutableStateOf("月") }
     var anchor by rememberSaveable(metricId) { mutableStateOf((focus?.day ?: LocalDate.now()).toString()) }
+    var customFrom by rememberSaveable(metricId) { mutableStateOf(LocalDate.now().minusDays(6).toString()) }
+    var customTo by rememberSaveable(metricId) { mutableStateOf(LocalDate.now().toString()) }
     var mode by rememberSaveable(metricId) { mutableStateOf("value") }
     var openedFocus by rememberSaveable(metricId) { mutableStateOf("") }
     var chosenChart by rememberSaveable(metricId) { mutableStateOf(chartType) }
     var selectingSeries by rememberSaveable(metricId) { mutableStateOf(false) }
     var timerDialog by rememberSaveable(metricId) { mutableStateOf(false) }
     val firstDay = LocalDate.parse(anchor)
-    val window = analysisWindow(period, firstDay)
+    val window = if (period == CUSTOM_PERIOD) {
+        val cf = runCatching { LocalDate.parse(customFrom) }.getOrDefault(firstDay.minusDays(6))
+        val ct = runCatching { LocalDate.parse(customTo) }.getOrDefault(firstDay)
+        if (cf <= ct) AnalysisWindow(cf, ct) else AnalysisWindow(ct, cf)
+    } else analysisWindow(period, firstDay)
+    val partialCurrent = remember(period, window) { isPartialCurrentWindow(period, window) }
     val field = fields.firstOrNull { "field:${it.s("id")}" == mode }
     val counts = mode == "count"
     val places = if (counts) null else displayPlaces(field ?: config)
@@ -63,7 +70,8 @@ fun MetricPanel(
         else supportedChartStylesForComponent(obj("metricId" to metricId), config, field)
     }
     val type = resolvedChartStyle(if (chooseChart) chosenChart else chartType, supportedStyles)
-    val monthly = period == "年" && type != "heatmap"
+    val windowDays = (window.to.toEpochDay() - window.from.toEpochDay() + 1L).coerceAtLeast(1L)
+    val monthly = (period == "年" || (period == CUSTOM_PERIOD && windowDays > 95L)) && type != "heatmap"
     LaunchedEffect(focus?.token) {
         if (focus != null && focus.token != openedFocus) {
             openedFocus = focus.token
@@ -249,7 +257,19 @@ fun MetricPanel(
             }
         }
         AtlasPeriodTabs(analysisPeriods, period, onSelect = { period = it })
-        TimeRangeControl(period, firstDay, window.from, window.to) { anchor = it.toString() }
+        TimeRangeControl(
+            period = period,
+            anchor = firstDay,
+            from = window.from,
+            to = window.to,
+            onSelect = { anchor = it.toString() },
+            onSelectCustomRange = { rf, rt ->
+                period = CUSTOM_PERIOD
+                customFrom = rf.toString()
+                customTo = rt.toString()
+                anchor = rt.toString()
+            }
+        )
         if (selectingSeries) ChoiceDialog("选择数据", choices, mode, onDismiss = { selectingSeries = false }) {
             mode = it
             selectingSeries = false
@@ -274,7 +294,7 @@ fun MetricPanel(
                                 if (window.to == LocalDate.now()) "当前值" else "截至 ${window.to}"
                             else -> current.summary
                         }
-                        val periodDelta = remember(period, current.value, previousValue, current.summaryUnit, current.countsWithoutValues, counts) {
+                        val periodDelta = remember(period, current.value, previousValue, current.summaryUnit, current.countsWithoutValues, counts, partialCurrent) {
                             val isDuration = !counts && !current.countsWithoutValues && current.summaryUnit in setOf("秒", "分钟", "小时")
                             val formatter: ((BigDecimal) -> String)? = if (isDuration) {
                                 { diff ->
@@ -282,7 +302,7 @@ fun MetricPanel(
                                     formatDuration(secs)
                                 }
                             } else null
-                            computePeriodDelta(period, current.value, previousValue, formatAbsolute = formatter)
+                            computePeriodDelta(period, current.value, previousValue, formatAbsolute = formatter, partialCurrent = partialCurrent)
                         }
                         if (compositeProjection == null || mode != "value") AnalysisHighlight(
                             label = summaryHeading,

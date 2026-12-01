@@ -198,4 +198,49 @@ class DeviceReviewFixesUnitTest {
         assertTrue(isCurrentAnalysisPeriod("年", java.time.LocalDate.of(2026, 1, 1), today))
         assertFalse(isCurrentAnalysisPeriod("年", java.time.LocalDate.of(2025, 12, 31), today))
     }
+
+    @Test
+    fun partialCurrentWindowUsesFairToDateComparisonAndCustomRangeShiftsCleanly() {
+        // 2026-12-01 是星期二（2026-11-30 是星期一）；拿 2026-11-30 星期一测试「本周只有周一」场景
+        val monday = java.time.LocalDate.of(2026, 11, 30)
+        val thisWeek = analysisWindow("周", monday) // 11-30 .. 12-06
+        assertTrue(isPartialCurrentWindow("周", thisWeek, monday))
+        val prevWeekToDate = previousAnalysisWindow("周", thisWeek, monday)
+        assertEquals(java.time.LocalDate.of(2026, 11, 23), prevWeekToDate.from)
+        assertEquals(java.time.LocalDate.of(2026, 11, 23), prevWeekToDate.to)
+        assertEquals("较上周同期", periodComparisonPrefix("周", partialCurrent = true))
+
+        // 历史完整周（上周）应与上上周完整 7 天对比
+        val lastWeek = analysisWindow("周", java.time.LocalDate.of(2026, 11, 25))
+        assertFalse(isPartialCurrentWindow("周", lastWeek, monday))
+        val prevFullWeek = previousAnalysisWindow("周", lastWeek, monday)
+        assertEquals(java.time.LocalDate.of(2026, 11, 16), prevFullWeek.from)
+        assertEquals(java.time.LocalDate.of(2026, 11, 22), prevFullWeek.to)
+        assertEquals("较上周", periodComparisonPrefix("周", partialCurrent = false))
+
+        // 月初 12 月 1 号应与上月 11 月 1 号（1 天）同期对比，绝不拿 1 天对比整月 30 天
+        val dec1 = java.time.LocalDate.of(2026, 12, 1)
+        val decMonth = analysisWindow("月", dec1)
+        assertTrue(isPartialCurrentWindow("月", decMonth, dec1))
+        val prevMonthToDate = previousAnalysisWindow("月", decMonth, dec1)
+        assertEquals(java.time.LocalDate.of(2026, 11, 1), prevMonthToDate.from)
+        assertEquals(java.time.LocalDate.of(2026, 11, 1), prevMonthToDate.to)
+        assertEquals("较上月同期", periodComparisonPrefix("月", partialCurrent = true))
+
+        // 3 月 30 日对比 2 月同期自动钳制至 2 月末（2 月 28 日）
+        val mar30 = java.time.LocalDate.of(2026, 3, 30)
+        val marMonth = analysisWindow("月", mar30)
+        val febToDate = previousAnalysisWindow("月", marMonth, mar30)
+        assertEquals(java.time.LocalDate.of(2026, 2, 1), febToDate.from)
+        assertEquals(java.time.LocalDate.of(2026, 2, 28), febToDate.to)
+
+        // 自定义近 7 天窗口平移与对比前 7 天
+        val custom7 = AnalysisWindow(java.time.LocalDate.of(2026, 11, 25), java.time.LocalDate.of(2026, 12, 1))
+        val prev7 = previousAnalysisWindow(CUSTOM_PERIOD, custom7, dec1)
+        assertEquals(java.time.LocalDate.of(2026, 11, 18), prev7.from)
+        assertEquals(java.time.LocalDate.of(2026, 11, 24), prev7.to)
+        assertEquals("较前同期", periodComparisonPrefix(CUSTOM_PERIOD))
+        val shiftedBack = shiftCustomWindow(custom7.from, custom7.to, -1)
+        assertEquals(prev7, shiftedBack)
+    }
 }

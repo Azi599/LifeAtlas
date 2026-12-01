@@ -2,7 +2,7 @@
 
 更新于 2026-12-01。源码位于 `C:\Users\lala\Documents\Codex\2026-11-13\https-chatgpt-com-share-6af655f8-a764\work\LifeAtlas`（分支 `build/verify-android`），构建缓存、测试产物与安装包位于 D 盘。架构设计、数据底层、Agent 引擎、视觉与交互全部围绕「原生自由 Agent + 简洁优雅体验」统一迭代。
 
-> **发版硬性规范**：每次发版必须以 `:app:assembleStandaloneRelease`（R8 代码压缩 + 资源缩减 + `isDebuggable = false` + ART Baseline Profile）产出规范命名的 APK（`D:\ai-projects\LifeAtlas\outputs\LifeAtlas-v<ver>-c<code>.apk`），同步递增 `gradle.properties` 中的 `atlasVersionCode`（+1）与 `atlasVersionName`（及 `app/build.gradle.kts` 默认值），经 `aapt2 dump badging`（核验包名 `com.lifeatlas.app.newhost.test` 且无 `application-debuggable`）与 `apksigner verify`（锁定签名指纹不变）验收通过，完成 Git commit + 同名 tag 后，再通过 `Publish-GitHubRelease.ps1` 推送含详尽 Markdown 日志的 GitHub Release。当前正式版本：**`versionCode = 42` / `versionName = 0.4.10`**（`4.62 MB` 真 Release 包）。
+> **发版硬性规范**：每次发版必须以 `:app:assembleStandaloneRelease`（R8 代码压缩 + 资源缩减 + `isDebuggable = false` + ART Baseline Profile）产出规范命名的 APK（`D:\ai-projects\LifeAtlas\outputs\LifeAtlas-v<ver>-c<code>.apk`），同步递增 `gradle.properties` 中的 `atlasVersionCode`（+1）与 `atlasVersionName`（及 `app/build.gradle.kts` 默认值），经 `aapt2 dump badging`（核验包名 `com.lifeatlas.app.newhost.test` 且无 `application-debuggable`）与 `apksigner verify`（锁定签名指纹不变）验收通过，完成 Git commit + 同名 tag 后，再通过 `Publish-GitHubRelease.ps1` 推送含详尽 Markdown 日志的 GitHub Release。当前正式版本：**`versionCode = 43` / `versionName = 0.4.11`**（`4.64 MB` 真 Release 包）。
 
 ## 防复发工程铁律（2026-11-27 沉淀，2026-11-29 扩充，后续每次改动必检）
 
@@ -15,6 +15,14 @@
 7. **真 Release 交付 + Git 版本化 + 运行时数据自检**：禁止以可调试 `debug` 包作为正式交付，统一走 `release`（保留 `.test` 后缀与锁定证书、关闭 `isDebuggable`、开启 R8 与 `proguard-rules.pro` 保护枚举/Serializable/ViewModel）；每次发版先完成 Git 提交与打标；应用启动自动运行 `DataIntegrityChecker` 四项一致性核对。
 
 ## 最新实现概览（2026-12-01）
+
+### 000000000000. 零臃肿自定义时间段 + 公平同期（To-Date）环比对比（`0.4.11 / c43` 已发布 GitHub Release）
+- **零臃肿「自选时间段」（`AnalysisData.kt` / `Analytics.kt` / `MetricAnalysis.kt`）**：
+  - 顶部保留极简 4 格 `日 | 周 | 月 | 年` 不增加第 5 格；点中间日历打开的任意周期弹窗右上角提供轻入口 **`自选区间`**，内置 **`近 7 天 / 近 30 天 / 近 90 天`** 一键捷径与原生「晨曦星图」双点起止连选月历；
+  - 处于自定义区间时，中间日期条显示 `M月d日 – M月d日 · N天`，左右箭头自动按所选天数等步长翻页，点顶部 `日/周/月/年` 一秒切回标准周期；单指标分析超过 95 天自动按月聚合。
+- **公平同期对比（To-Date）根治周一/月初/年初对比失真（`AnalysisData.kt` / `Analytics.kt` / `MetricAnalysis.kt`）**：
+  - 当本周/本月/今年尚未走完时（`isPartialCurrentWindow == true`），`previousAnalysisWindow` 自动截取上一周期相同已过天数（周一比上周周一、周三比上周周一～周三、12 月 1 号比 11 月 1 号、跨月自动钳制至月末），并清晰标注「`较上周同期 / 较上月同期 / 较去年同期`」；完整历史周期继续与上一完整周期对比；自定义区间与紧邻等长前 N 天对比（「`较前同期`」）；
+  - 同步将「先改代码跑单测汇报、待用户确认后再统一发版」节奏守则写入 `AGENTS.md`，JVM 单测增至 **143/143** 全绿。
 
 ### 00000000000. 全应用周期与日期选择器统一焕新为「晨曦星图」原生 UI（`0.4.10 / c42` 已发布 GitHub Release）
 - **彻底重构分析页日 / 周 / 月 / 年周期选择器（`AnalysisData.kt` / `Analytics.kt`）**：
@@ -192,5 +200,5 @@
 
 | 类型 | 路径 | 大小（字节） | 版本 | 修改时间 | SHA-256 |
 | --- | --- | --- | --- | --- | --- |
-| **最新正式交付包（已同步 GitHub Release `v0.4.10-c42`，真 Release R8 + ART Baseline Profile）** | `D:\ai-projects\LifeAtlas\outputs\LifeAtlas-v0.4.10-c42.apk` | `4,847,332`（4.62 MB） | `0.4.10 (c42)` | `2026-12-01` | `31b46f51d4275e14fd80f06412e5d5a31ac821c155682bbe6e193f235b238261` |
-| **构建产物包（与正式包同源一致）** | `D:\ai-projects\LifeAtlas\build\app\outputs\apk\standalone\release\app-standalone-release.apk` | `4,847,332`（4.62 MB） | `0.4.10 (c42)` | `2026-12-01` | `31b46f51d4275e14fd80f06412e5d5a31ac821c155682bbe6e193f235b238261` |
+| **最新正式交付包（已同步 GitHub Release `v0.4.11-c43`，真 Release R8 + ART Baseline Profile）** | `D:\ai-projects\LifeAtlas\outputs\LifeAtlas-v0.4.11-c43.apk` | `4,863,720`（4.64 MB） | `0.4.11 (c43)` | `2026-12-01` | `d836142463ceb86afd4f2b63dbf8a88bdfe48b726d5a6c028ded71e41fe7959c` |
+| **构建产物包（与正式包同源一致）** | `D:\ai-projects\LifeAtlas\build\app\outputs\apk\standalone\release\app-standalone-release.apk` | `4,863,720`（4.64 MB） | `0.4.11 (c43)` | `2026-12-01` | `d836142463ceb86afd4f2b63dbf8a88bdfe48b726d5a6c028ded71e41fe7959c` |

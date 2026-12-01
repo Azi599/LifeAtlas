@@ -12,6 +12,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal val analysisPeriods = listOf("日", "周", "月", "年")
+internal const val CUSTOM_PERIOD = "自定义"
 
 internal data class AnalysisWindow(val from: LocalDate, val to: LocalDate) {
     fun months(): List<AnalysisWindow> =
@@ -35,6 +36,25 @@ internal fun analysisWindow(period: String, anchor: LocalDate): AnalysisWindow {
     }
     return AnalysisWindow(from, to)
 }
+
+/** 按自定义区间的自然天数等步长向前/向后翻页。 */
+internal fun shiftCustomWindow(from: LocalDate, to: LocalDate, direction: Long): AnalysisWindow {
+    val orderedFrom = if (from <= to) from else to
+    val orderedTo = if (from <= to) to else from
+    val spanDays = (orderedTo.toEpochDay() - orderedFrom.toEpochDay() + 1L).coerceAtLeast(1L)
+    val delta = spanDays * direction
+    return AnalysisWindow(orderedFrom.plusDays(delta), orderedTo.plusDays(delta))
+}
+
+/**
+ * 判断当前分析窗口是否为「尚未走完的当期」（例如周一查看本周、每月 1 号查看本月、年中查看今年）。
+ * 此类窗口若直接与上一完整周期（7 天 / 30 天 / 365 天）对比会严重失真，应改为同期对比（To-Date）。
+ */
+internal fun isPartialCurrentWindow(
+    period: String,
+    window: AnalysisWindow,
+    today: LocalDate = LocalDate.now()
+): Boolean = period in setOf("周", "月", "年") && !today.isBefore(window.from) && today.isBefore(window.to)
 
 /**
  * 生成某月按自然周（周一至周日）切分的日历行，用于「选择日期」与「整行选择周」弹窗。
@@ -71,28 +91,60 @@ internal fun isCurrentAnalysisPeriod(
     today: LocalDate = LocalDate.now()
 ): Boolean = analysisWindow(period, anchor) == analysisWindow(period, today)
 
-internal fun previousAnalysisWindow(period: String, window: AnalysisWindow): AnalysisWindow = when (period) {
-    "日" -> AnalysisWindow(window.from.minusDays(1), window.to.minusDays(1))
-    "周" -> AnalysisWindow(window.from.minusWeeks(1), window.to.minusWeeks(1))
-    "月" -> {
-        val prevMonth = YearMonth.from(window.from).minusMonths(1)
-        AnalysisWindow(prevMonth.atDay(1), prevMonth.atEndOfMonth())
+internal fun previousAnalysisWindow(
+    period: String,
+    window: AnalysisWindow,
+    today: LocalDate = LocalDate.now()
+): AnalysisWindow {
+    if (isPartialCurrentWindow(period, window, today)) {
+        val elapsedDays = (today.toEpochDay() - window.from.toEpochDay()).coerceAtLeast(0L)
+        return when (period) {
+            "周" -> {
+                val prevFrom = window.from.minusWeeks(1)
+                AnalysisWindow(prevFrom, prevFrom.plusDays(elapsedDays))
+            }
+            "月" -> {
+                val prevMonth = YearMonth.from(window.from).minusMonths(1)
+                val prevFrom = prevMonth.atDay(1)
+                val prevTo = prevFrom.plusDays(elapsedDays).coerceAtMost(prevMonth.atEndOfMonth())
+                AnalysisWindow(prevFrom, prevTo)
+            }
+            "年" -> {
+                val prevYearStart = window.from.minusYears(1).withDayOfYear(1)
+                val prevYearEnd = prevYearStart.withDayOfYear(prevYearStart.lengthOfYear())
+                val prevTo = prevYearStart.plusDays(elapsedDays).coerceAtMost(prevYearEnd)
+                AnalysisWindow(prevYearStart, prevTo)
+            }
+            else -> {
+                val days = (window.to.toEpochDay() - window.from.toEpochDay() + 1L).coerceAtLeast(1L)
+                AnalysisWindow(window.from.minusDays(days), window.from.minusDays(1))
+            }
+        }
     }
-    "年" -> {
-        val prevYear = window.from.minusYears(1)
-        AnalysisWindow(prevYear.withDayOfYear(1), prevYear.withDayOfYear(prevYear.lengthOfYear()))
-    }
-    else -> {
-        val days = (window.to.toEpochDay() - window.from.toEpochDay() + 1L).coerceAtLeast(1L)
-        AnalysisWindow(window.from.minusDays(days), window.from.minusDays(1))
+    return when (period) {
+        "日" -> AnalysisWindow(window.from.minusDays(1), window.to.minusDays(1))
+        "周" -> AnalysisWindow(window.from.minusWeeks(1), window.to.minusWeeks(1))
+        "月" -> {
+            val prevMonth = YearMonth.from(window.from).minusMonths(1)
+            AnalysisWindow(prevMonth.atDay(1), prevMonth.atEndOfMonth())
+        }
+        "年" -> {
+            val prevYear = window.from.minusYears(1)
+            AnalysisWindow(prevYear.withDayOfYear(1), prevYear.withDayOfYear(prevYear.lengthOfYear()))
+        }
+        else -> {
+            val days = (window.to.toEpochDay() - window.from.toEpochDay() + 1L).coerceAtLeast(1L)
+            AnalysisWindow(window.from.minusDays(days), window.from.minusDays(1))
+        }
     }
 }
 
-internal fun periodComparisonPrefix(period: String): String = when (period) {
+internal fun periodComparisonPrefix(period: String, partialCurrent: Boolean = false): String = when (period) {
     "日" -> "较昨日"
-    "周" -> "较上周"
-    "月" -> "较上月"
-    "年" -> "较去年"
+    "周" -> if (partialCurrent) "较上周同期" else "较上周"
+    "月" -> if (partialCurrent) "较上月同期" else "较上月"
+    "年" -> if (partialCurrent) "较去年同期" else "较去年"
+    CUSTOM_PERIOD -> "较前同期"
     else -> "较上期"
 }
 
@@ -105,10 +157,11 @@ internal fun computePeriodDelta(
     period: String,
     current: BigDecimal?,
     previous: BigDecimal?,
+    partialCurrent: Boolean = false,
     formatAbsolute: ((BigDecimal) -> String)? = null
 ): PeriodDelta? {
     if (current == null || previous == null) return null
-    val prefix = periodComparisonPrefix(period)
+    val prefix = periodComparisonPrefix(period, partialCurrent)
     val diff = current.subtract(previous)
     val eps = BigDecimal("0.0001")
     if (diff.abs() < eps) return PeriodDelta("$prefix 持平", 0)

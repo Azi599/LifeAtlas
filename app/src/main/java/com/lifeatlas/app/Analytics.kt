@@ -218,11 +218,29 @@ fun Analytics(
                     selected == "starmap" -> {
                         var starPeriod by rememberSaveable { mutableStateOf("月") }
                         var starDate by rememberSaveable { mutableStateOf(LocalDate.now().toString()) }
+                        var starCustomFrom by rememberSaveable { mutableStateOf(LocalDate.now().minusDays(6).toString()) }
+                        var starCustomTo by rememberSaveable { mutableStateOf(LocalDate.now().toString()) }
                         val starAnchor = runCatching { LocalDate.parse(starDate) }.getOrDefault(LocalDate.now())
-                        val starWindow = analysisWindow(starPeriod, starAnchor)
+                        val starWindow = if (starPeriod == CUSTOM_PERIOD) {
+                            val cf = runCatching { LocalDate.parse(starCustomFrom) }.getOrDefault(starAnchor.minusDays(6))
+                            val ct = runCatching { LocalDate.parse(starCustomTo) }.getOrDefault(starAnchor)
+                            if (cf <= ct) AnalysisWindow(cf, ct) else AnalysisWindow(ct, cf)
+                        } else analysisWindow(starPeriod, starAnchor)
                         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             AtlasPeriodTabs(analysisPeriods, starPeriod, { starPeriod = it })
-                            TimeRangeControl(starPeriod, starAnchor, starWindow.from, starWindow.to) { starDate = it.toString() }
+                            TimeRangeControl(
+                                period = starPeriod,
+                                anchor = starAnchor,
+                                from = starWindow.from,
+                                to = starWindow.to,
+                                onSelect = { starDate = it.toString() },
+                                onSelectCustomRange = { rf, rt ->
+                                    starPeriod = CUSTOM_PERIOD
+                                    starCustomFrom = rf.toString()
+                                    starCustomTo = rt.toString()
+                                    starDate = rt.toString()
+                                }
+                            )
                             StarMapCorrelationPanel(
                                 vm = vm,
                                 state = state,
@@ -345,9 +363,20 @@ private fun AnalyticsOverview(
     var spendingChart by rememberSaveable { mutableStateOf("ring") }
     var activeDetailChart by rememberSaveable { mutableStateOf("") }
     var showAllPinned by rememberSaveable { mutableStateOf(false) }
+    var customFrom by rememberSaveable { mutableStateOf(LocalDate.now().minusDays(6).toString()) }
+    var customTo by rememberSaveable { mutableStateOf(LocalDate.now().toString()) }
     val anchor = LocalDate.parse(date)
-    val window = analysisWindow(period, anchor)
-    val prevWindow = remember(period, window) { previousAnalysisWindow(period, window) }
+    val window = if (period == CUSTOM_PERIOD) {
+        val cf = runCatching { LocalDate.parse(customFrom) }.getOrDefault(anchor.minusDays(6))
+        val ct = runCatching { LocalDate.parse(customTo) }.getOrDefault(anchor)
+        if (cf <= ct) AnalysisWindow(cf, ct) else AnalysisWindow(ct, cf)
+    } else analysisWindow(period, anchor)
+    val partialCurrent = remember(period, window, systemToday) {
+        isPartialCurrentWindow(period, window, systemToday)
+    }
+    val prevWindow = remember(period, window, systemToday) {
+        previousAnalysisWindow(period, window, systemToday)
+    }
     val from = window.from
     val to = window.to
     LaunchedEffect(period, from, to, onContextChange) {
@@ -484,7 +513,19 @@ private fun AnalyticsOverview(
         )
         AtlasSectionTitle("时段概览")
         AtlasPeriodTabs(analysisPeriods, period, { period = it })
-        TimeRangeControl(period, anchor, from, to) { date = it.toString() }
+        TimeRangeControl(
+            period = period,
+            anchor = anchor,
+            from = from,
+            to = to,
+            onSelect = { date = it.toString() },
+            onSelectCustomRange = { rf, rt ->
+                period = CUSTOM_PERIOD
+                customFrom = rf.toString()
+                customTo = rt.toString()
+                date = rt.toString()
+            }
+        )
 
         if (activityFailure.isNotBlank()) Text(activityFailure, color = colors.error)
         if (timeFailure.isNotBlank()) Text(timeFailure, color = colors.error)
@@ -511,8 +552,10 @@ private fun AnalyticsOverview(
                         val curExpVal = primaryCash.s("expense").toBigDecimalOrNull()
                         val prevPrimaryCash = prevFinance?.cash?.firstOrNull { it.s("unit") == unit }
                         val prevExpVal = prevPrimaryCash?.s("expense")?.toBigDecimalOrNull()
-                        val financeDelta = remember(period, curExpVal, prevExpVal) {
-                            if (prevExpVal != null && prevExpVal.signum() > 0) computePeriodDelta(period, curExpVal, prevExpVal) else null
+                        val financeDelta = remember(period, curExpVal, prevExpVal, partialCurrent) {
+                            if (prevExpVal != null && prevExpVal.signum() > 0) {
+                                computePeriodDelta(period, curExpVal, prevExpVal, partialCurrent = partialCurrent)
+                            } else null
                         }
                         val exp = curExpVal?.let { "${displayDecimal(it, 2)} $unit" } ?: "0 $unit"
                         val inc = primaryCash.s("income").toBigDecimalOrNull()?.let { "收入 ${displayDecimal(it, 2)} $unit" }
@@ -548,8 +591,8 @@ private fun AnalyticsOverview(
                             val map = if (recordedTime.isNotEmpty()) pt.timed else pt.untimed
                             if (map.isEmpty()) null else MathEngine.sum(map.values.toList())
                         }
-                        val timeDelta = remember(period, curDurSec, prevDurSec) {
-                            computePeriodDelta(period, curDurSec, prevDurSec, formatAbsolute = ::formatDuration)
+                        val timeDelta = remember(period, curDurSec, prevDurSec, partialCurrent) {
+                            computePeriodDelta(period, curDurSec, prevDurSec, formatAbsolute = ::formatDuration, partialCurrent = partialCurrent)
                         }
                         val mainDur = formatDuration(curDurSec)
                         val topItem = (recordedTime.firstOrNull() ?: untimedTime.firstOrNull())?.let { "最多：${it.name}" }.orEmpty()
@@ -567,8 +610,8 @@ private fun AnalyticsOverview(
                         if (hasFinanceData || hasTimeData) HorizontalDivider(color = colors.outlineVariant)
                         val rec = activity!!
                         val prevTotal = prevActivity?.total?.takeIf { it > 0L }?.toBigDecimal()
-                        val actDelta = remember(period, rec.total, prevTotal) {
-                            computePeriodDelta(period, rec.total.toBigDecimal(), prevTotal)
+                        val actDelta = remember(period, rec.total, prevTotal, partialCurrent) {
+                            computePeriodDelta(period, rec.total.toBigDecimal(), prevTotal, partialCurrent = partialCurrent)
                         }
                         OverviewSummaryRow(
                             symbol = AtlasSymbol.Analysis,
@@ -1208,10 +1251,28 @@ private fun CashflowSummary(cash: JSONObject) {
 }
 
 @Composable
-internal fun TimeRangeControl(period: String, anchor: LocalDate, from: LocalDate, to: LocalDate, onSelect: (LocalDate) -> Unit) {
+internal fun TimeRangeControl(
+    period: String,
+    anchor: LocalDate,
+    from: LocalDate,
+    to: LocalDate,
+    onSelect: (LocalDate) -> Unit,
+    onSelectCustomRange: ((LocalDate, LocalDate) -> Unit)? = null
+) {
     var pickerOpen by rememberSaveable { mutableStateOf(false) }
+    var customRangeOpen by rememberSaveable { mutableStateOf(false) }
     val rangeDate = remember { java.time.format.DateTimeFormatter.ofPattern("M月d日") }
     val title = when (period) {
+        CUSTOM_PERIOD -> {
+            val days = (to.toEpochDay() - from.toEpochDay() + 1L).coerceAtLeast(1L)
+            if (from == to) {
+                if (from == LocalDate.now()) "今天 · ${from.format(rangeDate)}" else from.toString()
+            } else {
+                val left = if (from.year == to.year) from.format(rangeDate) else "${from.year}年${from.format(rangeDate)}"
+                val right = if (from.year == to.year) to.format(rangeDate) else "${to.year}年${to.format(rangeDate)}"
+                "$left – $right · ${days}天"
+            }
+        }
         "年" -> "${anchor.year} 年"
         "月" -> monthTitle(YearMonth.from(anchor))
         "周" -> {
@@ -1221,6 +1282,13 @@ internal fun TimeRangeControl(period: String, anchor: LocalDate, from: LocalDate
         else -> if (anchor == LocalDate.now()) "今天 · ${anchor.format(rangeDate)}" else anchor.toString()
     }
     fun shift(direction: Long) {
+        if (period == CUSTOM_PERIOD && onSelectCustomRange != null) {
+            val shifted = shiftCustomWindow(from, to, direction)
+            if (shifted.from.year in 1900..9999 && shifted.to.year in 1900..9999) {
+                onSelectCustomRange(shifted.from, shifted.to)
+            }
+            return
+        }
         val selected = when (period) {
             "年" -> anchor.plusYears(direction)
             "月" -> anchor.plusMonths(direction)
@@ -1231,20 +1299,30 @@ internal fun TimeRangeControl(period: String, anchor: LocalDate, from: LocalDate
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-        AtlasIconButton(AtlasSymbol.Back, "上一$period", { shift(-1) })
+        AtlasIconButton(AtlasSymbol.Back, if (period == CUSTOM_PERIOD) "上一时间段" else "上一$period", { shift(-1) })
         AtlasControl(
             title = title,
             icon = AtlasSymbol.Calendar,
-            onClick = { pickerOpen = true },
+            onClick = {
+                if (period == CUSTOM_PERIOD && onSelectCustomRange != null) customRangeOpen = true
+                else pickerOpen = true
+            },
             modifier = Modifier.weight(1f).testTag("time-range-picker-$period")
         )
-        AtlasIconButton(AtlasSymbol.Next, "下一$period", { shift(1) })
+        AtlasIconButton(AtlasSymbol.Next, if (period == CUSTOM_PERIOD) "下一时间段" else "下一$period", { shift(1) })
+    }
+    val openCustom: (() -> Unit)? = onSelectCustomRange?.let {
+        {
+            pickerOpen = false
+            customRangeOpen = true
+        }
     }
     if (pickerOpen) {
         when (period) {
             "年" -> YearChoiceDialog(
                 selectedYear = anchor.year,
                 onDismiss = { pickerOpen = false },
+                onSwitchCustomRange = openCustom,
                 onSelect = { year ->
                     pickerOpen = false
                     onSelect(LocalDate.of(year, 1, 1))
@@ -1253,6 +1331,7 @@ internal fun TimeRangeControl(period: String, anchor: LocalDate, from: LocalDate
             "月" -> MonthChoiceDialog(
                 month = YearMonth.from(anchor),
                 onDismiss = { pickerOpen = false },
+                onSwitchCustomRange = openCustom,
                 onSelect = { ym ->
                     pickerOpen = false
                     onSelect(ym.atDay(1))
@@ -1261,6 +1340,7 @@ internal fun TimeRangeControl(period: String, anchor: LocalDate, from: LocalDate
             "周" -> WeekChoiceDialog(
                 selectedAnchor = anchor,
                 onDismiss = { pickerOpen = false },
+                onSwitchCustomRange = openCustom,
                 onSelect = { weekMonday ->
                     pickerOpen = false
                     onSelect(weekMonday)
@@ -1269,12 +1349,24 @@ internal fun TimeRangeControl(period: String, anchor: LocalDate, from: LocalDate
             else -> DayChoiceDialog(
                 selectedDate = anchor,
                 onDismiss = { pickerOpen = false },
+                onSwitchCustomRange = openCustom,
                 onSelect = { day ->
                     pickerOpen = false
                     onSelect(day)
                 }
             )
         }
+    }
+    if (customRangeOpen && onSelectCustomRange != null) {
+        DateRangeChoiceDialog(
+            initialFrom = from,
+            initialTo = to,
+            onDismiss = { customRangeOpen = false },
+            onSelect = { pickedFrom, pickedTo ->
+                customRangeOpen = false
+                onSelectCustomRange(pickedFrom, pickedTo)
+            }
+        )
     }
 }
 
@@ -1295,9 +1387,30 @@ private fun monthTitle(month: YearMonth) = "${month.year} 年 ${month.monthValue
 private val WEEKDAY_HEADERS = listOf("一", "二", "三", "四", "五", "六", "日")
 
 @Composable
+private fun PeriodDialogTitleRow(title: String, onSwitchCustomRange: (() -> Unit)?) {
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(title)
+        if (onSwitchCustomRange != null) {
+            TextButton(
+                onClick = onSwitchCustomRange,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                modifier = Modifier.heightIn(min = 32.dp).testTag("switch-custom-range")
+            ) {
+                Text("自选区间", style = MaterialTheme.typography.labelLarge)
+            }
+        }
+    }
+}
+
+@Composable
 internal fun DayChoiceDialog(
     selectedDate: LocalDate,
     onDismiss: () -> Unit,
+    onSwitchCustomRange: (() -> Unit)? = null,
     onSelect: (LocalDate) -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
@@ -1309,7 +1422,7 @@ internal fun DayChoiceDialog(
         onDismissRequest = onDismiss,
         shape = MaterialTheme.shapes.large,
         containerColor = colors.surface,
-        title = { Text("选择日期") },
+        title = { PeriodDialogTitleRow("选择日期", onSwitchCustomRange) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -1377,6 +1490,7 @@ internal fun DayChoiceDialog(
 private fun WeekChoiceDialog(
     selectedAnchor: LocalDate,
     onDismiss: () -> Unit,
+    onSwitchCustomRange: (() -> Unit)? = null,
     onSelect: (LocalDate) -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
@@ -1392,7 +1506,7 @@ private fun WeekChoiceDialog(
         onDismissRequest = onDismiss,
         shape = MaterialTheme.shapes.large,
         containerColor = colors.surface,
-        title = { Text("选择周") },
+        title = { PeriodDialogTitleRow("选择周", onSwitchCustomRange) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -1485,7 +1599,12 @@ private fun WeekChoiceDialog(
 }
 
 @Composable
-private fun MonthChoiceDialog(month: YearMonth, onDismiss: () -> Unit, onSelect: (YearMonth) -> Unit) {
+private fun MonthChoiceDialog(
+    month: YearMonth,
+    onDismiss: () -> Unit,
+    onSwitchCustomRange: (() -> Unit)? = null,
+    onSelect: (YearMonth) -> Unit
+) {
     val colors = MaterialTheme.colorScheme
     val tokens = LocalAtlasTokens.current
     val currentMonth = remember { YearMonth.now() }
@@ -1494,7 +1613,7 @@ private fun MonthChoiceDialog(month: YearMonth, onDismiss: () -> Unit, onSelect:
         onDismissRequest = onDismiss,
         shape = MaterialTheme.shapes.large,
         containerColor = colors.surface,
-        title = { Text("选择月份") },
+        title = { PeriodDialogTitleRow("选择月份", onSwitchCustomRange) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -1553,6 +1672,7 @@ private fun MonthChoiceDialog(month: YearMonth, onDismiss: () -> Unit, onSelect:
 private fun YearChoiceDialog(
     selectedYear: Int,
     onDismiss: () -> Unit,
+    onSwitchCustomRange: (() -> Unit)? = null,
     onSelect: (Int) -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
@@ -1565,7 +1685,7 @@ private fun YearChoiceDialog(
         onDismissRequest = onDismiss,
         shape = MaterialTheme.shapes.large,
         containerColor = colors.surface,
-        title = { Text("选择年份") },
+        title = { PeriodDialogTitleRow("选择年份", onSwitchCustomRange) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -1624,6 +1744,146 @@ private fun YearChoiceDialog(
 }
 
 @Composable
+private fun DateRangeChoiceDialog(
+    initialFrom: LocalDate,
+    initialTo: LocalDate,
+    onDismiss: () -> Unit,
+    onSelect: (LocalDate, LocalDate) -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    val tokens = LocalAtlasTokens.current
+    val today = remember { LocalDate.now() }
+    val fmt = remember { java.time.format.DateTimeFormatter.ofPattern("M月d日") }
+    var startDate by remember(initialFrom, initialTo) { mutableStateOf<LocalDate?>(initialFrom) }
+    var endDate by remember(initialFrom, initialTo) { mutableStateOf<LocalDate?>(initialTo) }
+    var visibleMonth by remember(initialTo) { mutableStateOf(YearMonth.from(initialTo)) }
+    val weeks = remember(visibleMonth) { weeksInMonthGrid(visibleMonth) }
+
+    val rangeSummary = when {
+        startDate != null && endDate != null -> {
+            val f = minOf(startDate!!, endDate!!)
+            val t = maxOf(startDate!!, endDate!!)
+            val days = (t.toEpochDay() - f.toEpochDay() + 1L).coerceAtLeast(1L)
+            if (f == t) "${f.format(fmt)} · 1 天" else "${f.format(fmt)} – ${t.format(fmt)} · 共 $days 天"
+        }
+        startDate != null -> "${startDate!!.format(fmt)} 起 · 再点一天确定结束"
+        else -> "点击起止日期"
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = MaterialTheme.shapes.large,
+        containerColor = colors.surface,
+        title = { Text("自选时间段") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(7L to "近 7 天", 30L to "近 30 天", 90L to "近 90 天").forEach { (days, label) ->
+                        Surface(
+                            onClick = { onSelect(today.minusDays(days - 1L), today) },
+                            modifier = Modifier.weight(1f).height(36.dp).testTag("custom-preset-$days"),
+                            shape = RoundedCornerShape(10.dp),
+                            color = colors.surfaceContainerLow,
+                            border = BorderStroke(1.dp, tokens.controlBorder)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(label, style = MaterialTheme.typography.labelMedium, color = colors.primary)
+                            }
+                        }
+                    }
+                }
+                Text(rangeSummary, style = MaterialTheme.typography.bodySmall, color = colors.primary)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    AtlasIconButton(AtlasSymbol.Back, "上个月", { visibleMonth = visibleMonth.minusMonths(1) }, enabled = visibleMonth.year > 1900)
+                    Text(monthTitle(visibleMonth), Modifier.weight(1f), textAlign = TextAlign.Center, style = MaterialTheme.typography.titleSmall)
+                    AtlasIconButton(AtlasSymbol.Next, "下个月", { visibleMonth = visibleMonth.plusMonths(1) }, enabled = visibleMonth.year < 9999)
+                }
+                Row(Modifier.fillMaxWidth()) {
+                    WEEKDAY_HEADERS.forEach { wd ->
+                        Text(
+                            wd,
+                            Modifier.weight(1f),
+                            textAlign = TextAlign.Center,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant
+                        )
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    val rangeStart = if (startDate != null && endDate != null) minOf(startDate!!, endDate!!) else startDate
+                    val rangeEnd = if (startDate != null && endDate != null) maxOf(startDate!!, endDate!!) else startDate
+                    weeks.forEach { row ->
+                        Row(Modifier.fillMaxWidth()) {
+                            row.forEach { day ->
+                                val inMonth = YearMonth.from(day) == visibleMonth
+                                val isEdge = day == rangeStart || day == rangeEnd
+                                val inRange = rangeStart != null && rangeEnd != null && !day.isBefore(rangeStart) && !day.isAfter(rangeEnd)
+                                val isToday = day == today
+                                val cellShape = when {
+                                    isEdge -> CircleShape
+                                    inRange -> RoundedCornerShape(6.dp)
+                                    else -> CircleShape
+                                }
+                                Surface(
+                                    onClick = {
+                                        when {
+                                            startDate == null || endDate != null -> {
+                                                startDate = day
+                                                endDate = null
+                                            }
+                                            day.isBefore(startDate) -> {
+                                                endDate = startDate
+                                                startDate = day
+                                            }
+                                            else -> {
+                                                endDate = day
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f).height(38.dp),
+                                    shape = cellShape,
+                                    color = when {
+                                        isEdge -> colors.primary
+                                        inRange -> colors.primaryContainer.copy(alpha = 0.65f)
+                                        isToday -> colors.surfaceContainerHigh
+                                        else -> Color.Transparent
+                                    }
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Text(
+                                            day.dayOfMonth.toString(),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = when {
+                                                isEdge -> colors.onPrimary
+                                                inRange -> colors.onPrimaryContainer
+                                                isToday -> colors.primary
+                                                inMonth -> colors.onSurface
+                                                else -> colors.onSurfaceVariant.copy(alpha = 0.42f)
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = startDate != null,
+                onClick = {
+                    val s = startDate ?: return@Button
+                    val e = endDate ?: s
+                    onSelect(minOf(s, e), maxOf(s, e))
+                }
+            ) { Text("确定") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+    )
+}
+
+@Composable
 internal fun PinnedBoardCard(
     view: JSONObject,
     vm: AtlasModel,
@@ -1666,12 +1926,20 @@ internal fun PinnedBoardCard(
     }
     var period by rememberSaveable(viewId) { mutableStateOf(initialInteractivePeriod) }
     var anchor by rememberSaveable(viewId) { mutableStateOf(primaryResolved.window.to.toString()) }
+    var customFrom by rememberSaveable(viewId) { mutableStateOf(primaryResolved.window.from.toString()) }
+    var customTo by rememberSaveable(viewId) { mutableStateOf(primaryResolved.window.to.toString()) }
     var userPickedRange by rememberSaveable(viewId) { mutableStateOf(false) }
     var rangeExpanded by rememberSaveable(viewId) { mutableStateOf(false) }
     var menuExpanded by remember { mutableStateOf(false) }
     val uiState by vm.ui.collectAsState()
     val anchorDate = runCatching { LocalDate.parse(anchor) }.getOrDefault(today)
-    val interactiveWindow = if (userPickedRange) analysisWindow(period, anchorDate) else null
+    val interactiveWindow = if (userPickedRange) {
+        if (period == CUSTOM_PERIOD) {
+            val cf = runCatching { LocalDate.parse(customFrom) }.getOrDefault(anchorDate.minusDays(6))
+            val ct = runCatching { LocalDate.parse(customTo) }.getOrDefault(anchorDate)
+            if (cf <= ct) AnalysisWindow(cf, ct) else AnalysisWindow(ct, cf)
+        } else analysisWindow(period, anchorDate)
+    } else null
     val colors = MaterialTheme.colorScheme
 
     val headerSubtitle = remember(components, primaryResolved, interactiveWindow, userPickedRange) {
@@ -1743,10 +2011,23 @@ internal fun PinnedBoardCard(
             if (showRangeControls || rangeExpanded) {
                 val displayedControlWindow = interactiveWindow ?: primaryResolved.window
                 AtlasPeriodTabs(analysisPeriods, period, onSelect = { period = it; userPickedRange = true })
-                TimeRangeControl(period, anchorDate, displayedControlWindow.from, displayedControlWindow.to) {
-                    anchor = it.toString()
-                    userPickedRange = true
-                }
+                TimeRangeControl(
+                    period = period,
+                    anchor = anchorDate,
+                    from = displayedControlWindow.from,
+                    to = displayedControlWindow.to,
+                    onSelect = {
+                        anchor = it.toString()
+                        userPickedRange = true
+                    },
+                    onSelectCustomRange = { rf, rt ->
+                        period = CUSTOM_PERIOD
+                        customFrom = rf.toString()
+                        customTo = rt.toString()
+                        anchor = rt.toString()
+                        userPickedRange = true
+                    }
+                )
                 if (userPickedRange) {
                     TextButton(onClick = {
                         period = initialInteractivePeriod

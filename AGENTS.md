@@ -58,7 +58,8 @@
 2. **目录归属、Git 规范与端到端发版验收**：
    - 构建缓存与交付产物一律放 D 盘（`D:\ai-projects\LifeAtlas\`），本地 APK 统一按规范版本号命名（`LifeAtlas-v<ver>-c<code>.apk`），打包前先删旧构建 APK 避免 ZIP 空洞。
    - 每次发版必须递增 `gradle.properties` 与 `app/build.gradle.kts` 的 `versionCode` / `versionName`，跑通全量离线 JVM 单测 + `aapt2`（验证 `IS_DEBUGGABLE=False` 与包名版本）+ `apksigner` 验签。
-   - **发版必提交并打标**：每次发版先在 Git 完成干净提交并打对应标签（如 `v0.4.7-c39`），再通过 `Publish-GitHubRelease.ps1` 推送含详尽中文更新日志的 GitHub Release，最后执行匿名公开端到端 OTA 校验确认 `PASS`。
+   - **发版节奏守则（禁止频繁零碎发包）**：日常连续迭代或讨论多条需求时，**先完成代码改动、离线单元测试验证并向用户汇报结果，等用户说完并明确确认需要发版时，再统一递增版本号、构建真 Release 包、Git 提交打标并推送 GitHub Release**，严禁每改完一个小点就自动打一个更新包。
+   - **发版必提交并打标**：每次正式发版先在 Git 完成干净提交并打对应标签（如 `v0.4.11-c43`），再通过 `Publish-GitHubRelease.ps1` 推送含详尽中文更新日志的 GitHub Release，最后执行匿名公开端到端 OTA 校验确认 `PASS`。
    - 严禁将任何 Token、`.keystore`、`/android-user/` 或 `.apk` 提交进 Git；严禁对用户日常真机执行破坏性自动化测试。
 3. **数据向后兼容与零僵尸代码**：
    - SQLite 升版与备份恢复必须原地无损兼容旧版数据；取消的功能同步清理入口、死分支与文档说明。
