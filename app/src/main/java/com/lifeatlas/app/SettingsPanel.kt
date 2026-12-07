@@ -342,12 +342,16 @@ private fun AiSettings(vm: AtlasModel, onSaved: (() -> Unit)?) {
     var oauthMessage by remember { mutableStateOf("") }
     var oauthError by remember { mutableStateOf(false) }
     var thinkingLevelId by rememberSaveable { mutableStateOf(saved.thinkingLevel.id) }
+    var customHeadersText by rememberSaveable { mutableStateOf(formatCustomHeadersText(saved.customHeaders)) }
+    var showCustomHeaders by rememberSaveable { mutableStateOf(saved.customHeaders.isNotEmpty()) }
     val authMode = AiAuthMode.fromId(authModeId)
     val thinkingLevel = ThinkingLevel.fromId(thinkingLevelId)
+    val parsedCustomHeaders = remember(customHeadersText) { parseCustomHeadersText(customHeadersText) }
     val presets = remember {
         listOf(
             AiPreset("ChatGPT 官方登录 (Responses)", AiConfig.OPENAI_RESPONSES_ENDPOINT, AiConfig.OPENAI_RESPONSES_MODEL),
             AiPreset("DeepSeek", AiConfig.DEEPSEEK_ENDPOINT, AiConfig.DEEPSEEK_MODEL),
+            AiPreset("OpenCode Go", AiConfig.OPENCODE_GO_ENDPOINT, AiConfig.OPENCODE_GO_DEFAULT_MODEL),
             AiPreset("OpenAI (API Key)", AiConfig.OPENAI_ENDPOINT, AiConfig.OPENAI_RESPONSES_MODEL),
             AiPreset("Gemini (AI Studio)", AiConfig.GEMINI_OPENAI_ENDPOINT, AiConfig.GEMINI_DEFAULT_MODEL),
             AiPreset("通义千问", AiConfig.DASHSCOPE_ENDPOINT, "")
@@ -356,7 +360,11 @@ private fun AiSettings(vm: AtlasModel, onSaved: (() -> Unit)?) {
     val address = aiEndpoint(endpoint)
     val provider = when {
         authMode == AiAuthMode.CHATGPT_OAUTH -> presets.first()
-        else -> presets.drop(1).firstOrNull { aiEndpoint(it.endpoint)?.host == address?.host }
+        else -> presets.drop(1).firstOrNull {
+            val presetAddr = aiEndpoint(it.endpoint)
+            presetAddr?.host == address?.host &&
+                (!presetAddr?.host.equals("opencode.ai", ignoreCase = true) || isOpenCodeGoEndpoint(endpoint))
+        }
     }
     val normalized = normalizedChatEndpoint(endpoint)
     var hasStoredOAuthSession by remember {
@@ -467,7 +475,7 @@ private fun AiSettings(vm: AtlasModel, onSaved: (() -> Unit)?) {
                                     if (model.isBlank() || model.contains("deepseek", true) || model.contains("gemini", true) || model.contains("qwen", true)) {
                                         model = AiConfig.OPENAI_RESPONSES_MODEL
                                     }
-                                    vm.settings.saveAi(endpoint, model.trim(), "", thinkingLevel, AiAuthMode.CHATGPT_OAUTH)
+                                    vm.settings.saveAi(endpoint, model.trim(), "", thinkingLevel, AiAuthMode.CHATGPT_OAUTH, customHeadersText)
                                     oauthMessage = "登录成功，已自动切换并保存为 OpenAI Responses 接口。"
                                     oauthError = false
                                     testMessage = ""
@@ -529,6 +537,12 @@ private fun AiSettings(vm: AtlasModel, onSaved: (() -> Unit)?) {
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.onSurfaceVariant
                 )
+            } else if (isOpenCodeGoEndpoint(normalized)) {
+                Text(
+                    "已自动适配 OpenCode Go（自动附带 x-opencode-session 会话头，可用模型如 glm-5.4 / kimi-k3 / deepseek-v4.1-flash）。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant
+                )
             }
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
@@ -566,7 +580,16 @@ private fun AiSettings(vm: AtlasModel, onSaved: (() -> Unit)?) {
                                 val effectiveKey = if (authMode == AiAuthMode.CHATGPT_OAUTH) {
                                     vm.settings.chatGptOAuth()?.accessToken.orEmpty()
                                 } else key.trim()
-                                val cfg = AiConfig(normalized, effectiveKey, model.trim().ifBlank { "default" }, thinkingLevel, authMode, oauthAccount)
+                                val cfg = AiConfig(
+                                    endpoint = normalized,
+                                    key = effectiveKey,
+                                    model = model.trim().ifBlank { "default" },
+                                    thinkingLevel = thinkingLevel,
+                                    authMode = authMode,
+                                    oauthAccount = oauthAccount,
+                                    customHeaders = parsedCustomHeaders,
+                                    openCodeSessionId = saved.openCodeSessionId
+                                )
                                 scope.launch {
                                     try {
                                         val list = vm.planner.fetchAvailableModels(cfg)
@@ -607,6 +630,39 @@ private fun AiSettings(vm: AtlasModel, onSaved: (() -> Unit)?) {
                         key, { key = it; testMessage = "" }, label = { Text("API 密钥") },
                         visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth(),
                         singleLine = true, enabled = !testing && !state.busy, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password)
+                    )
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = !testing && !state.busy && !oauthSigningIn, role = Role.Button) {
+                            showCustomHeaders = !showCustomHeaders
+                        }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        if (parsedCustomHeaders.isNotEmpty()) "自定义请求头（已配置 ${parsedCustomHeaders.size} 项）" else "自定义请求头（可选）",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (parsedCustomHeaders.isNotEmpty()) colors.primary else colors.onSurfaceVariant
+                    )
+                    Text(
+                        if (showCustomHeaders) "收起" else "展开",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.primary
+                    )
+                }
+                if (showCustomHeaders) {
+                    OutlinedTextField(
+                        value = customHeadersText,
+                        onValueChange = { customHeadersText = it; testMessage = "" },
+                        label = { Text("自定义请求头（每行 Key: Value 或 JSON）") },
+                        placeholder = { Text("x-opencode-session: my-session\nUser-Agent: opencode") },
+                        modifier = Modifier.fillMaxWidth().testTag("ai-custom-headers-input"),
+                        enabled = !testing && !state.busy && !oauthSigningIn,
+                        minLines = 2,
+                        maxLines = 5
                     )
                 }
             }
@@ -708,7 +764,16 @@ private fun AiSettings(vm: AtlasModel, onSaved: (() -> Unit)?) {
                         val effectiveKey = if (authMode == AiAuthMode.CHATGPT_OAUTH) {
                             vm.settings.chatGptOAuth()?.accessToken.orEmpty()
                         } else key.trim()
-                        val config = AiConfig(normalized, effectiveKey, model.trim(), thinkingLevel, authMode, oauthAccount)
+                        val config = AiConfig(
+                            endpoint = normalized,
+                            key = effectiveKey,
+                            model = model.trim(),
+                            thinkingLevel = thinkingLevel,
+                            authMode = authMode,
+                            oauthAccount = oauthAccount,
+                            customHeaders = parsedCustomHeaders,
+                            openCodeSessionId = saved.openCodeSessionId
+                        )
                         scope.launch {
                             try {
                                 vm.planner.checkConnection(config)
@@ -726,10 +791,19 @@ private fun AiSettings(vm: AtlasModel, onSaved: (() -> Unit)?) {
                     }) { Text(if (testing) "正在连接…" else "测试连接") }
                     Button(enabled = valid && !testing && !state.busy && !oauthSigningIn, onClick = {
                         val effectiveKey = if (authMode == AiAuthMode.CHATGPT_OAUTH) "" else key.trim()
-                        val current = AiConfig(normalized, effectiveKey, model.trim(), thinkingLevel, authMode, oauthAccount)
+                        val current = AiConfig(
+                            endpoint = normalized,
+                            key = effectiveKey,
+                            model = model.trim(),
+                            thinkingLevel = thinkingLevel,
+                            authMode = authMode,
+                            oauthAccount = oauthAccount,
+                            customHeaders = parsedCustomHeaders,
+                            openCodeSessionId = saved.openCodeSessionId
+                        )
                         focus.clearFocus()
                         val job = vm.work("保存 AI 设置") {
-                            vm.settings.saveAi(current.endpoint, current.model, current.key, current.thinkingLevel, current.authMode)
+                            vm.settings.saveAi(current.endpoint, current.model, current.key, current.thinkingLevel, current.authMode, customHeadersText)
                             obj("message" to "AI 设置已保存")
                         }
                         if (onSaved != null) scope.launch {

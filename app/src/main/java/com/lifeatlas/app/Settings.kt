@@ -33,6 +33,8 @@ class Settings(context:Context) {
     fun ai(): AiConfig {
         val mode = AiAuthMode.fromId(prefs.getString("auth_mode", null))
         val oauth = if (mode == AiAuthMode.CHATGPT_OAUTH) chatGptOAuth() else null
+        val customHeaders = parseCustomHeadersText(getSecret("custom_headers"))
+        val openCodeSid = stableOpenCodeSessionId()
         return if (mode == AiAuthMode.CHATGPT_OAUTH && oauth != null) {
             AiConfig(
                 endpoint = prefs.getString("endpoint", "").orEmpty().ifBlank { AiConfig.OPENAI_RESPONSES_ENDPOINT },
@@ -40,7 +42,9 @@ class Settings(context:Context) {
                 model = prefs.getString("model", "").orEmpty().ifBlank { AiConfig.OPENAI_RESPONSES_MODEL },
                 thinkingLevel = ThinkingLevel.fromId(prefs.getString("thinking_level", null)),
                 authMode = AiAuthMode.CHATGPT_OAUTH,
-                oauthAccount = oauth.accountLabel
+                oauthAccount = oauth.accountLabel,
+                customHeaders = customHeaders,
+                openCodeSessionId = openCodeSid
             )
         } else {
             AiConfig(
@@ -48,7 +52,9 @@ class Settings(context:Context) {
                 key = getSecret("api_key"),
                 model = prefs.getString("model", "").orEmpty(),
                 thinkingLevel = ThinkingLevel.fromId(prefs.getString("thinking_level", null)),
-                authMode = AiAuthMode.API_KEY
+                authMode = AiAuthMode.API_KEY,
+                customHeaders = customHeaders,
+                openCodeSessionId = openCodeSid
             )
         }
     }
@@ -66,14 +72,23 @@ class Settings(context:Context) {
         val parsed = aiEndpoint(endpoint)
         if (model.isBlank() || parsed == null) return "未连接"
         val host = parsed.host.orEmpty().lowercase()
+        val path = parsed.path.orEmpty().lowercase()
         val provider = when {
             host.contains("deepseek.com") -> "DeepSeek"
             host.contains("openai.com") -> "OpenAI"
             host.contains("generativelanguage.googleapis.com") -> "Gemini"
             host.contains("dashscope.aliyuncs.com") -> "通义千问"
+            host.contains("opencode.ai") -> if (path.contains("/go")) "OpenCode Go" else "OpenCode"
             else -> null
         }
         return listOfNotNull(provider, model).joinToString(" · ")
+    }
+    fun stableOpenCodeSessionId(): String {
+        val existing = prefs.getString("opencode_session_id", "").orEmpty()
+        if (existing.isNotBlank()) return existing
+        val created = java.util.UUID.randomUUID().toString()
+        prefs.edit().putString("opencode_session_id", created).apply()
+        return created
     }
     fun stableOAuthHostId(): String {
         val existing = prefs.getString("chatgpt_oauth_host_id", "").orEmpty()
@@ -133,7 +148,8 @@ class Settings(context:Context) {
         model: String,
         key: String,
         thinkingLevel: ThinkingLevel = ThinkingLevel.DEFAULT,
-        authMode: AiAuthMode = AiAuthMode.API_KEY
+        authMode: AiAuthMode = AiAuthMode.API_KEY,
+        customHeadersText: String = ""
     ) {
         val address = aiEndpoint(endpoint) ?: error("请填写可用的 HTTPS API 地址")
         require(model.isNotBlank()) { "请填写模型名称" }
@@ -143,6 +159,8 @@ class Settings(context:Context) {
             }
         }
         val storedKey = if (authMode == AiAuthMode.API_KEY) key.trim().takeIf(String::isNotBlank)?.let(::encrypt) else null
+        val normalizedHeaders = formatCustomHeadersText(parseCustomHeadersText(customHeadersText))
+        val storedHeaders = normalizedHeaders.takeIf(String::isNotBlank)?.let(::encrypt)
         prefs.edit()
             .putString("endpoint", address.toASCIIString())
             .putString("model", model.trim())
@@ -152,6 +170,7 @@ class Settings(context:Context) {
                 if (authMode == AiAuthMode.API_KEY) {
                     if (storedKey == null) remove("api_key") else putString("api_key", storedKey)
                 }
+                if (storedHeaders == null) remove("custom_headers") else putString("custom_headers", storedHeaders)
             }.apply()
     }
 }
@@ -168,6 +187,8 @@ internal fun normalizedChatEndpoint(raw: String): String {
         path.isBlank() && address.host.equals("api.deepseek.com", ignoreCase = true) -> "/chat/completions"
         path.isBlank() -> "/v1/chat/completions"
         path.endsWith("/v1") || path.endsWith("/beta") -> "$path/chat/completions"
+        (address.host.equals("opencode.ai", ignoreCase = true) || address.host.orEmpty().lowercase().endsWith(".opencode.ai")) &&
+            (path == "/zen/go" || path == "/inference/go") -> "$path/v1/chat/completions"
         else -> return address.toASCIIString()
     }
     return URI(address.scheme, null, address.host, address.port, normalized, address.query, null).toASCIIString()

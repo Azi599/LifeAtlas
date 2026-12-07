@@ -389,4 +389,60 @@ class DeviceReviewFixesUnitTest {
         val mergedSecs = unionSeconds(listOf(parts[1].second, RecordedSpan(overlapStart, overlapEnd)))
         assertEquals(0, mergedSecs!!.compareTo(java.math.BigDecimal("7200")))
     }
+
+    @Test
+    fun customHeadersAndOpenCodeGoEndpointWorkAsExpected() {
+        // 1. 多行 Key: Value 解析 + 过滤保留头 + 大小写去重
+        val parsedLines = parseCustomHeadersText(
+            """
+            # 注释行应忽略
+            User-Agent: opencode-custom/1.0
+            Content-Type: text/plain
+            x-opencode-session: sess-123
+            X-OpenCode-Session: sess-456
+            """.trimIndent()
+        )
+        assertEquals(2, parsedLines.size)
+        assertEquals("opencode-custom/1.0", parsedLines["User-Agent"])
+        assertEquals("sess-456", parsedLines["X-OpenCode-Session"])
+        assertFalse(parsedLines.keys.any { it.equals("Content-Type", ignoreCase = true) })
+
+        // 2. JSON 格式兼容
+        val parsedJson = parseCustomHeadersText("""{"HTTP-Referer":"https://lifeatlas.app","X-Title":"LifeAtlas"}""")
+        assertEquals("https://lifeatlas.app", parsedJson["HTTP-Referer"])
+        assertEquals("LifeAtlas", parsedJson["X-Title"])
+
+        // 3. OpenCode Go 端点归一化与 /models 推导
+        assertTrue(isOpenCodeGoEndpoint("https://opencode.ai/zen/go"))
+        assertTrue(isOpenCodeGoEndpoint(AiConfig.OPENCODE_GO_ENDPOINT))
+        assertFalse(isOpenCodeGoEndpoint(AiConfig.DEEPSEEK_ENDPOINT))
+        assertEquals(
+            "https://opencode.ai/zen/go/v1/chat/completions",
+            normalizedChatEndpoint("https://opencode.ai/zen/go")
+        )
+        assertEquals(
+            "https://opencode.ai/zen/go/v1/models",
+            deriveModelsEndpoint("https://opencode.ai/zen/go")
+        )
+
+        // 4. OpenCode Go 自动注入 x-opencode-session，且允许自定义头覆盖
+        val autoCfg = AiConfig(
+            endpoint = AiConfig.OPENCODE_GO_ENDPOINT,
+            key = "sk-test",
+            model = AiConfig.OPENCODE_GO_DEFAULT_MODEL,
+            openCodeSessionId = "auto-uuid-001"
+        )
+        val autoHeaders = resolveEffectiveRequestHeaders(autoCfg)
+        assertEquals("Bearer sk-test", autoHeaders["Authorization"])
+        assertEquals("auto-uuid-001", autoHeaders["x-opencode-session"])
+
+        val overrideCfg = autoCfg.copy(
+            customHeaders = mapOf("X-OpenCode-Session" to "manual-sid", "X-Custom" to "val")
+        )
+        val overrideHeaders = resolveEffectiveRequestHeaders(overrideCfg)
+        assertEquals("Bearer sk-test", overrideHeaders["Authorization"])
+        assertEquals("manual-sid", overrideHeaders["X-OpenCode-Session"])
+        assertFalse(overrideHeaders.containsKey("x-opencode-session"))
+        assertEquals("val", overrideHeaders["X-Custom"])
+    }
 }

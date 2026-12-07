@@ -40,7 +40,9 @@ data class AiConfig(
     val model: String,
     val thinkingLevel: ThinkingLevel = ThinkingLevel.DEFAULT,
     val authMode: AiAuthMode = AiAuthMode.API_KEY,
-    val oauthAccount: String = ""
+    val oauthAccount: String = "",
+    val customHeaders: Map<String, String> = emptyMap(),
+    val openCodeSessionId: String = ""
 ) {
     val configured get() = aiEndpoint(endpoint) != null && model.isNotBlank() &&
         (authMode != AiAuthMode.CHATGPT_OAUTH || key.isNotBlank())
@@ -54,7 +56,92 @@ data class AiConfig(
         const val GEMINI_OPENAI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
         const val GEMINI_DEFAULT_MODEL = "gemini-2.5-flash"
         const val DASHSCOPE_ENDPOINT = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+        const val OPENCODE_GO_ENDPOINT = "https://opencode.ai/zen/go/v1/chat/completions"
+        const val OPENCODE_GO_DEFAULT_MODEL = "deepseek-v4.1-flash"
     }
+}
+
+private val HTTP_HEADER_NAME_REGEX = Regex("^[!#\$%&'*+\\-.^_`|~0-9A-Za-z]+$")
+private val RESERVED_TRANSPORT_HEADERS = setOf("content-type", "host", "content-length", "connection", "transfer-encoding")
+
+/**
+ * 纯函数：解析用户输入的自定义请求头（支持多行 `Key: Value` 或 JSON 对象 `{"Key":"Value"}`），
+ * 自动清理换行注入、过滤非法名称及底层传输保留头。
+ */
+internal fun parseCustomHeadersText(raw: String): Map<String, String> {
+    val trimmed = raw.trim()
+    if (trimmed.isBlank()) return emptyMap()
+    val parsed = linkedMapOf<String, String>()
+    val lowerKeyIndex = mutableMapOf<String, String>()
+    fun putSafe(rawName: String, rawValue: String) {
+        val name = rawName.replace(Regex("[\\r\\n]"), "").trim()
+        val value = rawValue.replace(Regex("[\\r\\n]"), " ").trim()
+        if (name.isBlank() || !HTTP_HEADER_NAME_REGEX.matches(name)) return
+        val lower = name.lowercase()
+        if (lower in RESERVED_TRANSPORT_HEADERS) return
+        lowerKeyIndex[lower]?.let { existing -> parsed.remove(existing) }
+        lowerKeyIndex[lower] = name
+        parsed[name] = value
+    }
+    if (trimmed.startsWith("{")) {
+        val json = runCatching { JSONObject(trimmed) }.getOrNull()
+        if (json != null) {
+            json.keys().forEach { k ->
+                val v = json.opt(k)
+                if (v != null && v != JSONObject.NULL) putSafe(k, v.toString())
+            }
+            return parsed
+        }
+    }
+    trimmed.lineSequence().forEach { line ->
+        val clean = line.trim()
+        if (clean.isBlank() || clean.startsWith("#") || clean.startsWith("//")) return@forEach
+        val colon = clean.indexOf(':')
+        if (colon <= 0) return@forEach
+        putSafe(clean.substring(0, colon), clean.substring(colon + 1))
+    }
+    return parsed
+}
+
+internal fun formatCustomHeadersText(headers: Map<String, String>): String =
+    headers.entries.joinToString("\n") { (k, v) -> "$k: $v" }
+
+internal fun isOpenCodeGoEndpoint(endpoint: String): Boolean {
+    val u = aiEndpoint(endpoint) ?: return false
+    val host = u.host.orEmpty().lowercase()
+    val path = u.path.orEmpty().lowercase()
+    return (host == "opencode.ai" || host.endsWith(".opencode.ai")) &&
+        (path == "/zen/go" || path.startsWith("/zen/go/") || path == "/inference/go" || path.startsWith("/inference/go/"))
+}
+
+/**
+ * 纯函数：生成最终下发给服务端点的 HTTP 请求头（处理 Bearer 鉴权、OpenCode Go 必填的 `x-opencode-session` 以及用户自定义头覆盖）。
+ */
+internal fun resolveEffectiveRequestHeaders(config: AiConfig): Map<String, String> {
+    val out = linkedMapOf<String, String>()
+    val lowerIndex = mutableMapOf<String, String>()
+    fun setHeader(name: String, value: String) {
+        val lower = name.lowercase()
+        if (lower in RESERVED_TRANSPORT_HEADERS) return
+        lowerIndex[lower]?.let { out.remove(it) }
+        lowerIndex[lower] = name
+        out[name] = value
+    }
+    if (config.key.isNotBlank()) {
+        setHeader("Authorization", "Bearer ${config.key}")
+    }
+    if (isOpenCodeGoEndpoint(config.endpoint)) {
+        val sid = config.openCodeSessionId.trim().ifBlank { java.util.UUID.randomUUID().toString() }
+        setHeader("x-opencode-session", sid)
+    }
+    config.customHeaders.forEach { (k, v) ->
+        val cleanK = k.replace(Regex("[\\r\\n]"), "").trim()
+        val cleanV = v.replace(Regex("[\\r\\n]"), " ").trim()
+        if (cleanK.isNotBlank() && HTTP_HEADER_NAME_REGEX.matches(cleanK)) {
+            setHeader(cleanK, cleanV)
+        }
+    }
+    return out
 }
 
 internal class AiUnavailable(val question: String, val next: String = "retry", val imageRejected: Boolean = false) : Exception(question)
@@ -141,8 +228,9 @@ internal fun applyThinkingParameters(body: JSONObject, config: AiConfig, host: S
     val level = if (config.thinkingLevel == ThinkingLevel.AUTO) ThinkingLevel.MEDIUM else config.thinkingLevel
     val cleanHost = host.lowercase()
     val cleanModel = config.model.lowercase()
-    val isDeepSeek = cleanHost.contains("deepseek.com") || cleanModel.contains("deepseek")
-    val isDashScope = cleanHost.contains("dashscope.aliyuncs.com") || cleanModel.contains("qwen")
+    val isOpenCode = cleanHost == "opencode.ai" || cleanHost.endsWith(".opencode.ai")
+    val isDeepSeek = !isOpenCode && (cleanHost.contains("deepseek.com") || cleanModel.contains("deepseek"))
+    val isDashScope = !isOpenCode && (cleanHost.contains("dashscope.aliyuncs.com") || cleanModel.contains("qwen"))
 
     when (level) {
         ThinkingLevel.DEFAULT -> {
@@ -157,6 +245,13 @@ internal fun applyThinkingParameters(body: JSONObject, config: AiConfig, host: S
         }
         ThinkingLevel.LOW, ThinkingLevel.MEDIUM, ThinkingLevel.HIGH, ThinkingLevel.XHIGH -> {
             when {
+                isOpenCode -> {
+                    val effort = when (level) {
+                        ThinkingLevel.XHIGH -> "max"
+                        else -> level.id
+                    }
+                    body.put("reasoning_effort", effort)
+                }
                 isDeepSeek -> body.put("thinking", obj("type" to "enabled"))
                 isDashScope -> {
                     val budget = when (level) {

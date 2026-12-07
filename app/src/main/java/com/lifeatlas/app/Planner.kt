@@ -70,8 +70,8 @@ class Planner(private val actions: Actions) {
                         conn.connectTimeout = 15_000
                         conn.readTimeout = 20_000
                         conn.setRequestProperty("Accept", "application/json")
-                        if (activeConfig.key.isNotBlank()) {
-                            conn.setRequestProperty("Authorization", "Bearer ${activeConfig.key}")
+                        resolveEffectiveRequestHeaders(activeConfig).forEach { (headerName, headerValue) ->
+                            conn.setRequestProperty(headerName, headerValue)
                         }
                         val code = conn.responseCode
                         if (code == 401 && !refreshed && activeConfig.authMode == AiAuthMode.CHATGPT_OAUTH) {
@@ -1152,7 +1152,9 @@ class Planner(private val actions: Actions) {
             if (body.optBoolean("stream")) {
                 connection.setRequestProperty("Accept", "text/event-stream, application/json")
             }
-            if (config.key.isNotBlank()) connection.setRequestProperty("Authorization", "Bearer ${config.key}")
+            resolveEffectiveRequestHeaders(config).forEach { (headerName, headerValue) ->
+                connection.setRequestProperty(headerName, headerValue)
+            }
             connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
             val code = connection.responseCode
             if (code in 200..299) {
