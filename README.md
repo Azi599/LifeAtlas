@@ -1,7 +1,22 @@
-# Life Atlas — 构建链验证
+# Life Atlas
 
-全新工程，不使用旧 APK 源码，当前只包含用于验证构建链的空白启动界面；没有产品功能。
+Life Atlas 是本地优先、原生 Agent 驱动的 Android 个人生活数据化应用。通过单一自然对话入口与文字、图片、文件完成日常记录、账务核对、时间追踪、跨领域分析与持续文档维护，底部固定四个入口：**输入、时间轴、分析、我的**。
 
-GitHub Actions 流程在 runner 安装 JDK 17、Android SDK 与 Gradle 8.9，生成 Gradle Wrapper，编译 debug APK、运行单元测试任务并上传产物。当前环境未运行 Actions，也未验证配置是否成功。
+技术栈：Kotlin、Jetpack Compose、Material 3（晨曦星图 · 构成主义视觉与动效）、SQLite，最低支持 Android 12（API 31）。
 
-当前未内置 Gradle Wrapper 二进制文件；工作流会在构建环境中生成。建议构建成功后把验证过的 wrapper 加入版本控制，并为 Gradle 发行包增加 SHA-256 校验。暂未配置发布签名。应用 ID 与旧版不同，不能作为旧版原位升级或读取旧数据。
+## 文档导航
+
+- 架构与开发守则：[AGENTS.md](AGENTS.md)
+- 原生 Agent 架构原则：[docs/agent-architecture.md](docs/agent-architecture.md)
+- 产品基线：[docs/product-baseline.md](docs/product-baseline.md)
+- 视觉与动效规范：[docs/design-system.md](docs/design-system.md)
+- 当前工作状态：[docs/working-state.md](docs/working-state.md)
+- 完整文档索引：[docs/README.md](docs/README.md)
+
+## 本地构建与验证
+
+使用 JDK 17 与仓库自带 Gradle Wrapper（构建缓存位于 D 盘）：
+
+```powershell
+.\gradlew.bat :app:testStandaloneDebugUnitTest :app:assembleStandaloneDebug :app:assembleStandaloneDebugAndroidTest --init-script 'D:\ai-projects\LifeAtlas\tooling\external-build.gradle' --offline --no-daemon
+```
